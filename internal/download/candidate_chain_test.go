@@ -3,11 +3,13 @@ package download
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -164,15 +166,73 @@ func TestDownloadAdvancesCandidateOnServerError(t *testing.T) {
 		Client: newTestClient(), RetryCount: 2, RetryDelayMs: 1,
 		FallbackURLs: []string{spare.URL + "/a.m4s"},
 	}
-	if err := DownloadFile(context.Background(), primary.URL+"/a.m4s", dest, cfg); err != nil {
+	var err error
+	out := captureStdout(t, func() {
+		err = DownloadFile(context.Background(), primary.URL+"/a.m4s", dest, cfg)
+	})
+	if err != nil {
 		t.Fatalf("主地址 5xx 时应换到可用候选: %v", err)
 	}
-	got, err := os.ReadFile(dest)
-	if err != nil || !bytes.Equal(got, body) {
-		t.Fatalf("产物不符（err=%v, %d 字节）", err, len(got))
+	got, readErr := os.ReadFile(dest)
+	if readErr != nil || !bytes.Equal(got, body) {
+		t.Fatalf("产物不符（err=%v, %d 字节）", readErr, len(got))
 	}
-	if got := getOrder(&order, &mu); len(got) != 2 || got[0] != "primary" || got[1] != "spare" {
-		t.Errorf("GET 顺序 = %v，期望 [primary spare]", got)
+	if gotOrder := getOrder(&order, &mu); len(gotOrder) != 2 || gotOrder[0] != "primary" || gotOrder[1] != "spare" {
+		t.Errorf("GET 顺序 = %v，期望 [primary spare]", gotOrder)
+	}
+	// qa t47 F2-1：换候选日志必须命名服务器错误，而不是笼统的「连接失败」。
+	if !strings.Contains(out, "目标返回 500（服务器错误") {
+		t.Errorf("5xx 换候选日志没有命名服务器错误，实际输出:\n%s", out)
+	}
+	if strings.Contains(out, "连接失败（download failed: HTTP 500") {
+		t.Errorf("5xx 换候选日志仍打成连接失败，实际输出:\n%s", out)
+	}
+}
+
+// TestCandidateSwitchReasonText 钉住换候选的三类用户可见原因：404 文案不变、5xx 命名服务器
+// 错误、其余（网络/传输）仍是连接失败。
+//
+// 变异验证：去掉 candidateSwitchReason 的 5xx 分支，5xx 两行变红（回落到「连接失败」）。
+func TestCandidateSwitchReasonText(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+		not  string
+	}{
+		{
+			name: "404 文案不变",
+			err:  &httpStatusError{code: http.StatusNotFound, msg: "download failed: HTTP 404"},
+			want: "目标返回 404（镜像可能未覆盖该对象）",
+		},
+		{
+			name: "500 命名服务器错误",
+			err:  &httpStatusError{code: http.StatusInternalServerError, msg: "download failed: HTTP 500"},
+			want: "目标返回 500（服务器错误，镜像/源站临时故障）",
+			not:  "连接失败",
+		},
+		{
+			name: "503 命名服务器错误",
+			err:  &httpStatusError{code: http.StatusServiceUnavailable, msg: "download failed: HTTP 503"},
+			want: "目标返回 503（服务器错误，镜像/源站临时故障）",
+			not:  "连接失败",
+		},
+		{
+			name: "网络错误仍报连接失败",
+			err:  fmt.Errorf("dial tcp 127.0.0.1:1: connect: connection refused"),
+			want: "连接失败（dial tcp 127.0.0.1:1: connect: connection refused）",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := candidateSwitchReason(c.err)
+			if got != c.want {
+				t.Fatalf("candidateSwitchReason = %q，期望 %q", got, c.want)
+			}
+			if c.not != "" && strings.Contains(got, c.not) {
+				t.Errorf("换候选原因不该出现 %q：%q", c.not, got)
+			}
+		})
 	}
 }
 

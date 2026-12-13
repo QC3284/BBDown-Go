@@ -115,11 +115,18 @@ func candidateAttempts(chain []string, retryCount int) int {
 // 「要不要换候选、换之前退多久」此前由 candidateAdvanceable/advanceCandidate 各自判断；
 // 现在统一由 planTrackRetry（见 retry_policy.go）按错误分类给出，单线程与分片两条循环共用。
 //
-// candidateSwitchReason 给出换候选的用户可见原因（404 与连接失败的说法不同）。
+// candidateSwitchReason 给出换候选的用户可见原因：404（镜像未覆盖）、5xx（服务器错误）
+// 与连接失败三种说法必须分开。5xx 的换候选是 3.2.0 E 引入的（上游 v1.7.12 Q4），此前 5xx
+// 会落到「连接失败（download failed: HTTP 500）」——状态码明明是服务器错误，文案却像网络不通。
 func candidateSwitchReason(err error) string {
 	var se *httpStatusError
-	if errors.As(err, &se) && se.code == http.StatusNotFound {
-		return "目标返回 404（镜像可能未覆盖该对象）"
+	if errors.As(err, &se) {
+		switch {
+		case se.code == http.StatusNotFound:
+			return "目标返回 404（镜像可能未覆盖该对象）"
+		case se.code >= 500:
+			return fmt.Sprintf("目标返回 %d（服务器错误，镜像/源站临时故障）", se.code)
+		}
 	}
 	return fmt.Sprintf("连接失败（%v）", err)
 }
