@@ -546,6 +546,10 @@ func (w *Workflow) runPageLoop(ctx context.Context, a pageLoopArgs) ([]int, erro
 	return failedPages, nil
 }
 
+// danmakuCommentURL 是弹幕 Xml 的地址模板（%s = cid）。变量而非常量：离线用例注入假
+// 服务器（同 util 里 subtitleWebEndpoint 的接缝做法），生产路径恒为 comment.bilibili.com。
+var danmakuCommentURL = "https://comment.bilibili.com/%s.xml"
+
 func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page entity.Page, vInfo *entity.VInfo,
 	allPages []entity.Page, aidOri, savePathFormat, apiType string,
 	encodingPriority map[string]int, dfnPriority map[string]int, firstEncoding, lang string,
@@ -1001,6 +1005,9 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 			if err := download.DownloadFile(ctx, coverURL, newCover, dlCfg); err != nil {
 				return w.failPageWarn(pageStageDownload, "封面下载失败: %v", err)
 			}
+			// Cover-only 的产物是封面文件，不是 savePath（后者只有 .mp4 扩展名且从未创建）：
+			// 页间聚合行按 pageProduct 做 stat，不记这里会让累计恒为 0（qa task-17 F2-1）。
+			w.pageProduct = newCover
 			// Only drop the work dir when nothing else is in it.
 			if entries, err := os.ReadDir(page.Aid); err == nil && len(entries) == 0 {
 				os.Remove(page.Aid)
@@ -1013,7 +1020,9 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 
 		// Danmaku
 		if downloadDanmaku && !w.Cfg.OnlyShowInfo {
-			danmakuURL := fmt.Sprintf("https://comment.bilibili.com/%s.xml", page.Cid)
+			// --danmaku-only 提前返回时也要有真实产物路径：优先 ASS，退回保留的 Xml。
+			danmakuProduct := ""
+			danmakuURL := fmt.Sprintf(danmakuCommentURL, page.Cid)
 			xmlPath := strings.TrimSuffix(savePath, filepath.Ext(savePath)) + ".xml"
 			os.MkdirAll(filepath.Dir(xmlPath), 0755)
 			util.Log("正在下载弹幕Xml文件")
@@ -1032,11 +1041,19 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 					filtered := util.FilterDanmaku(items, w.Cfg.DanmakuFilter, w.Cfg.DanmakuFilterUser)
 					if len(filtered) > 0 {
 						util.Log("正在保存弹幕Ass文件...")
-						util.SaveDanmakuAsASS(filtered, assPath)
+						if err := util.SaveDanmakuAsASS(filtered, assPath); err == nil {
+							danmakuProduct = assPath
+						}
+					}
+					if danmakuProduct == "" {
+						danmakuProduct = xmlPath
 					}
 				}
 			}
 			if w.Cfg.DanmakuOnly {
+				if danmakuProduct != "" {
+					w.pageProduct = danmakuProduct
+				}
 				os.RemoveAll(page.Aid)
 				return true
 			}
@@ -1095,7 +1112,9 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 						}
 						outPath = strings.TrimSuffix(outPath, filepath.Ext(outPath)) + "." + util.SanitizePathSegment(s.Lan) + ext
 						os.MkdirAll(filepath.Dir(outPath), 0755)
-						os.Rename(s.Path, outPath)
+						if err := os.Rename(s.Path, outPath); err == nil {
+							w.pageProduct = outPath
+						}
 					}
 				}
 				os.RemoveAll(page.Aid)
@@ -1190,6 +1209,8 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 				return w.failPage(pageStageDownload, "P%d %v", page.Index, err)
 			}
 			if w.Cfg.SkipMux {
+				// 原始轨道就是最终产物（FLV 分支不经过下方的 Mux or save 块）。
+				w.pageProduct = videoPath
 				if w.OnSaved != nil {
 					w.OnSaved(videoPath)
 				}
@@ -1371,7 +1392,17 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 				return w.failPage(pageStageMux, "合并产物落盘失败: %v", err)
 			}
 		} else if w.Cfg.AudioOnly && audioPath != "" {
-			os.Rename(audioPath, savePath)
+			// AudioOnly + --skip-mux：音频轨直接落盘到目标路径。目标目录可能还不存在
+			//（多P 模板会生成 <videoTitle>/ 子目录，下载时的 os.MkdirAll 只建分P工作目录），
+			// 缺 MkdirAll 时 Rename 静默失败、产物滞留在分P工作目录，而 pageProduct/OnSaved
+			// 仍指向从未创建的 savePath——页间聚合行 stat 失败、累计恒为 0（qa task-17 F2-1）。
+			if err := os.MkdirAll(filepath.Dir(savePath), 0o755); err != nil {
+				return w.failPage(pageStageMux, "音频产物落盘失败: %v", err)
+			}
+			if err := os.Rename(audioPath, savePath); err != nil {
+				return w.failPage(pageStageMux, "音频产物落盘失败: %v", err)
+			}
+			audioPath = savePath // 落盘后的真实路径：下方 --skip-mux 的 OnSaved 不能再用旧临时路径
 		}
 
 		// Cleanup temp files (skip-mux keeps the raw streams as products, upstream).
@@ -1392,16 +1423,26 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 					os.Remove(m.Path)
 				}
 			}
-		} else if w.OnSaved != nil {
+		} else {
+			// --skip-mux 的产物就是原始轨道本身，pageProduct 必须指向真实存在的文件，
+			// 否则聚合行 stat 失败、累计恒为 0（qa task-17 F2-1）。AudioOnly 已在上面落盘，
+			// audioPath 此时就是 savePath；视频+音频并存时以视频为主产物。
 			if videoPath != "" {
-				w.OnSaved(videoPath)
+				w.pageProduct = videoPath
+			} else if audioPath != "" {
+				w.pageProduct = audioPath
 			}
-			if audioPath != "" {
-				w.OnSaved(audioPath)
-			}
-			for _, m := range backgroundMaterial {
-				if m.Path != "" {
-					w.OnSaved(m.Path)
+			if w.OnSaved != nil {
+				if videoPath != "" {
+					w.OnSaved(videoPath)
+				}
+				if audioPath != "" {
+					w.OnSaved(audioPath)
+				}
+				for _, m := range backgroundMaterial {
+					if m.Path != "" {
+						w.OnSaved(m.Path)
+					}
 				}
 			}
 		}

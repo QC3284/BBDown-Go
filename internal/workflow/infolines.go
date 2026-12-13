@@ -577,6 +577,10 @@ func tierResult(result *entity.ParsedResult, indexes []int) *entity.ParsedResult
 	return &filtered
 }
 
+// subtitleFetcher 是字幕清单获取的接缝：变量而非常量，离线用例注入假清单（同 util 里
+// subtitleWebEndpoint 的做法）；生产路径恒为 util.GetSubtitles。
+var subtitleFetcher = util.GetSubtitles
+
 // subtitlesFor 取本页字幕清单并缓存：显示阶段（v3 的「字幕: …」行）与下载阶段共用同一次请求。
 // 未启用字幕时返回 nil 且**不发请求**（与 enabledSidecars 的字幕条件逐条对应）。
 func (w *Workflow) subtitlesFor(ctx context.Context, page entity.Page) []entity.Subtitle {
@@ -589,7 +593,7 @@ func (w *Workflow) subtitlesFor(ctx context.Context, page entity.Page) []entity.
 	if subs, ok := w.subsCache[page.Cid]; ok {
 		return subs
 	}
-	subs, _ := util.GetSubtitles(ctx, w.HTTPClient, page.Aid, page.Cid, page.Epid, page.Index, w.Cfg.UseIntlAPI, w.Cfg.Cookie)
+	subs, _ := subtitleFetcher(ctx, w.HTTPClient, page.Aid, page.Cid, page.Epid, page.Index, w.Cfg.UseIntlAPI, w.Cfg.Cookie)
 	w.subsCache[page.Cid] = subs
 	return subs
 }
