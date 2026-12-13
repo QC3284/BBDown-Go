@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -2396,20 +2397,60 @@ func lockPath(path string) func() {
 	}
 }
 
+// archiveReadBufferSize 是归档查找的固定读缓冲（上游 5be87f3 的 ArchiveReadBufferSize）。
+const archiveReadBufferSize = 16 << 10
+
+// checkAidArchived 判断 aid 是否已归档。查找是流式的（固定缓冲 + 命中即返回）：
+// 归档文件随下载量增长，历史上这里每次 os.ReadFile 整个文件再 strings.Split，
+// 归档越大内存越大（upstream 5be87f3 把全量读改成有界缓冲流式查找）。
 func (w *Workflow) checkAidArchived(aid string) bool {
 	if !w.useAidArchive() {
 		return false
 	}
-	data, err := os.ReadFile(filepath.Join(appDirFunc(), "BBDown.archives"))
+	f, err := os.Open(filepath.Join(appDirFunc(), "BBDown.archives"))
 	if err != nil {
 		return false
 	}
-	for _, item := range strings.Split(string(data), "|") {
-		if item == aid {
-			return true
+	defer f.Close()
+	return containsArchiveAid(f, aid)
+}
+
+// containsArchiveAid 在归档内容里查找 "|aid|"。归档的存储格式是「每条以 | 结尾」
+// （saveAidArchived 写 aid + "|"），文件开头没有 |，所以查找串两侧各补一个虚拟的 |
+// ——开头补的用于第一条，结尾补的用于最后一条（上游 5be87f3 ContainsArchiveAidAsync）。
+//
+// 跨读边界：每读一块后保留 len(entry)-1 个字节到下一块开头，匹配串正好横跨两块时
+// 仍能找到；命中立即返回，不读完整个文件。
+func containsArchiveAid(r io.Reader, aid string) bool {
+	// aid 自身含分隔符时不可能作为完整条目出现在文件里；提前否定也避免拼出的
+	// entry 变成跨条目匹配。
+	if strings.Contains(aid, "|") {
+		return false
+	}
+	entry := "|" + aid + "|"
+	needle := []byte(entry)
+	overlap := len(entry) - 1
+	buf := make([]byte, archiveReadBufferSize+overlap+1)
+	// 文件开头补一个虚拟分隔符：第一条记录前面没有 |。
+	buf[0] = '|'
+	retained := 1
+	for {
+		n, err := r.Read(buf[retained : retained+archiveReadBufferSize])
+		if n > 0 {
+			length := retained + n
+			if bytes.Contains(buf[:length], needle) {
+				return true
+			}
+			retained = min(length, overlap)
+			copy(buf[:retained], buf[length-retained:length])
+		}
+		if err != nil || n == 0 {
+			break
 		}
 	}
-	return false
+	// 文件结尾补一个虚拟分隔符：最后一条记录以 | 结尾，补上后才能匹配最后一条。
+	buf[retained] = '|'
+	return bytes.Contains(buf[:retained+1], needle)
 }
 
 // saveAidArchived records an aid as downloaded.
