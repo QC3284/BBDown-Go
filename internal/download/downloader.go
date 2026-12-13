@@ -896,6 +896,8 @@ func singleDownload(ctx context.Context, url, destPath string, pr probeResult, c
 
 	lastErr := fmt.Errorf("download failed")
 	// 候选链：主地址在前，替换前的原地址与 playurl 的 backup_url 依次在后（本仓有意差异，§4.33）。
+	// 换候选的触发条件见 planTrackRetry：404、网络/传输失败，以及 5xx（镜像 567 等临时故障换回
+	// 原地址可能恢复，上游 v1.7.12 Q4 实测）；只有链上还有候选时才换。
 	// 每个候选至少出场一次，所以尝试次数取 max(--retry-count, 候选数)。
 	chain := cfg.candidateChain(url)
 	attempts := candidateAttempts(chain, cfg.retryCount())
@@ -1636,8 +1638,8 @@ func downloadRange(ctx context.Context, url, destPath string, clip clipRange, ex
 	tmpPath := clipPath(destPath, clip.idx)
 	rangeLen := clip.to - clip.from + 1
 
-	// 候选链与单线程路径同语义：每个分片独立走一遍链，404/连接失败就换下一个候选
-	// （本仓有意差异，见 §4.33）。
+	// 候选链与单线程路径同语义：每个分片独立走一遍链，404/连接失败/5xx 就换下一个候选
+	// （5xx 见上游 v1.7.12 Q4；本仓有意差异，见 §4.33）。
 	chain := cfg.candidateChain(url)
 	attempts := candidateAttempts(chain, cfg.retryCount())
 	cur := 0

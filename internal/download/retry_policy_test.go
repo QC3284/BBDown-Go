@@ -22,7 +22,8 @@ import (
 //   - 网络类 candidates>1 不再 SwitchCandidate → 「立刻换候选」各行变红；
 //   - 网络类无候选改回 defaultBackoff → 短退避各行变红；
 //   - 4xx（非 412/404）改成可重试 → 403 行变红；
-//   - 5xx 改成 SwitchCandidate → 5xx 行变红。
+//   - 5xx 有候选不再 SwitchCandidate → 「5xx 有候选：立刻换地址」行变红；
+//   - 5xx 无候选也 SwitchCandidate → 「5xx 无候选：沿用阶梯」行变红。
 func TestPlanTrackRetryClassifiesEachErrorKind(t *testing.T) {
 	const delay = 3 * time.Second // 生产默认 --retry-delay
 
@@ -56,8 +57,9 @@ func TestPlanTrackRetryClassifiesEachErrorKind(t *testing.T) {
 		{"404 无候选：沿用既有阶梯（上游 3×3=9 次的阶梯不动）", status(http.StatusNotFound), 0, 1, delay, retryClassNotFound, true, false, 3 * time.Second, false},
 		{"404 无候选第二次：2×delay", status(http.StatusNotFound), 1, 1, delay, retryClassNotFound, true, false, 6 * time.Second, false},
 
-		{"5xx 不换候选、沿用既有退避", status(http.StatusInternalServerError), 0, 2, delay, retryClassServer, true, false, 3 * time.Second, false},
-		{"5xx 第二次 2×delay", status(http.StatusBadGateway), 1, 1, delay, retryClassServer, true, false, 6 * time.Second, false},
+		{"5xx 有候选：立刻换地址、不退避（上游 v1.7.12 Q4）", status(http.StatusInternalServerError), 0, 2, delay, retryClassServer, true, true, 0, false},
+		{"5xx 无候选：沿用既有退避", status(http.StatusInternalServerError), 0, 1, delay, retryClassServer, true, false, 3 * time.Second, false},
+		{"5xx 无候选第二次 2×delay", status(http.StatusBadGateway), 1, 1, delay, retryClassServer, true, false, 6 * time.Second, false},
 
 		{"4xx（非 412/404）确定性失败不重试", status(http.StatusForbidden), 0, 3, delay, retryClassFatal, false, false, 0, false},
 

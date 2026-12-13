@@ -14,7 +14,8 @@ import (
 )
 
 // F4 多候选顺序回退：主地址之后的候选（替换前的原地址、playurl 的 backup_url）按序尝试，
-// 首个 404 或连接失败就换下一个；换地址消耗的是同一条轨道级重试阶梯，不额外叠加请求。
+// 首个 404、连接失败或 5xx 就换下一个（5xx 见上游 v1.7.12 Q4：镜像临时故障换回原地址可恢复）；
+// 换地址消耗的是同一条轨道级重试阶梯，不额外叠加请求。
 
 // recordedServer 起一个假 CDN：记录 GET 顺序，按需回 404 或正常内容。
 func recordedServer(t *testing.T, name string, notFound bool, body []byte, order *[]string, mu *sync.Mutex) *httptest.Server {
@@ -133,30 +134,45 @@ func TestDownloadAdvancesCandidateOnConnectionFailure(t *testing.T) {
 	}
 }
 
-// TestDownloadKeepsCandidateOnNon404Status：服务器明确回了 500 时不换候选——换地址只会拿到
-// 同样的应答，白白烧掉候选（阶梯语义仍是同地址重试）。
+// TestDownloadAdvancesCandidateOnServerError：主地址探测正常（HEAD 200），但下载 GET 回 500——
+// 镜像临时故障/567 不代表资源不存在，必须像 404 一样换候选（上游 v1.7.12 Q4 实测：镜像 567
+// 换回原地址可恢复）。没有候选时仍原地阶梯退避（见 retry_policy_test 的「5xx 无候选」行）。
 //
-// 变异验证：candidateAdvanceable 改成「一律返回 true」，本用例变红（候选被无谓访问）。
-func TestDownloadKeepsCandidateOnNon404Status(t *testing.T) {
-	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer broken.Close()
-
+// 变异验证：planTrackRetry 的 5xx 分支去掉 candidates>1 换候选条件 → 本用例变红（主地址重试
+// 耗尽后失败，备用候选从未被访问）。
+func TestDownloadAdvancesCandidateOnServerError(t *testing.T) {
+	body := []byte("reached-spare")
 	var order []string
 	var mu sync.Mutex
-	spare := recordedServer(t, "spare", false, []byte("ok"), &order, &mu)
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			// 探测必须在 HEAD 一步成功，否则探测自己的 GET 会先失败、走不到候选链。
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		mu.Lock()
+		order = append(order, "primary")
+		mu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer primary.Close()
+	spare := recordedServer(t, "spare", false, body, &order, &mu)
 
 	dest := filepath.Join(t.TempDir(), "out.bin")
 	cfg := DownloadConfig{
 		Client: newTestClient(), RetryCount: 2, RetryDelayMs: 1,
 		FallbackURLs: []string{spare.URL + "/a.m4s"},
 	}
-	if err := DownloadFile(context.Background(), broken.URL+"/a.m4s", dest, cfg); err == nil {
-		t.Fatal("500 时不得换候选后判成功")
+	if err := DownloadFile(context.Background(), primary.URL+"/a.m4s", dest, cfg); err != nil {
+		t.Fatalf("主地址 5xx 时应换到可用候选: %v", err)
 	}
-	if got := getOrder(&order, &mu); len(got) != 0 {
-		t.Errorf("500 不该触发候选回退，实际访问了 %v", got)
+	got, err := os.ReadFile(dest)
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("产物不符（err=%v, %d 字节）", err, len(got))
+	}
+	if got := getOrder(&order, &mu); len(got) != 2 || got[0] != "primary" || got[1] != "spare" {
+		t.Errorf("GET 顺序 = %v，期望 [primary spare]", got)
 	}
 }
 

@@ -33,7 +33,8 @@ const (
 	retryClassRiskControl
 	// retryClassNotFound：HTTP 404——镜像没覆盖该对象，候选链的触发条件。
 	retryClassNotFound
-	// retryClassServer：HTTP 5xx——上游临时故障，换候选没用。
+	// retryClassServer：HTTP 5xx——上游临时故障。链上还有候选时先换候选（镜像 5xx/567 换回
+	// 原地址可恢复，上游 v1.7.12 Q4 实测）；没有候选再原地阶梯退避。
 	retryClassServer
 	// retryClassNetwork：*url.Error / net.Error / io.ErrUnexpectedEOF 等连接与传输失败。
 	retryClassNetwork
@@ -81,7 +82,7 @@ var (
 	networkRetryBackoff = 500 * time.Millisecond
 )
 
-// defaultBackoff 是 5xx 与其它错误沿用的既有退避：上游 BBDownDownloadUtil 的
+// defaultBackoff 是 5xx（无候选可换时）与其它错误沿用的既有退避：上游 BBDownDownloadUtil 的
 // (retry+1)×RetryDelayMs（retry 为已失败次数）。本次只做分类，没有调整这条曲线的节奏。
 func defaultBackoff(attempt int, retryDelay time.Duration) time.Duration {
 	if attempt < 0 {
@@ -160,7 +161,8 @@ func classifyTrackError(err error) retryClass {
 //	412（风控）  —— 退避 1s→2s→4s… 上限 8s，且必须先成功轮换 UA 才重试（NeedsUARotation）
 //	网络/传输    —— 有候选：立刻换（Backoff=0）；没有：短退避（≤500ms）
 //	404          —— 有候选：立刻换；没有：沿用既有阶梯退避（无候选时与上游一致，9 次阶梯不动）
-//	5xx          —— 沿用既有阶梯退避，不换候选（换地址只会拿到同样的应答）
+//	5xx          —— 有候选：立刻换（镜像 5xx 换回原地址可能恢复，上游 v1.7.12 Q4）；
+//	               没有：沿用既有阶梯退避（换地址无用）
 //	4xx（非 412/404）—— 确定性失败，不重试（上游 API 层语义；换地址/重试都是白烧预算）
 //	其它（本地 IO / 产物长度不符）—— 沿用既有阶梯退避
 func planTrackRetry(err error, attempt, candidates int, retryDelay time.Duration) retryPlan {
@@ -193,6 +195,11 @@ func planTrackRetry(err error, attempt, candidates int, retryDelay time.Duration
 		return retryPlan{Class: class, Retry: true, Backoff: backoff}
 
 	case retryClassServer:
+		if candidates > 1 {
+			// 镜像 5xx（上游实测 567）不一定是资源不存在：换回原地址/备用候选常能恢复。
+			// 与 404/网络类同语义——先换候选，不为一个暂时故障的地址退避。
+			return retryPlan{Class: class, Retry: true, SwitchCandidate: true}
+		}
 		return retryPlan{Class: class, Retry: true, Backoff: defaultBackoff(attempt, retryDelay)}
 
 	default: // retryClassOther
