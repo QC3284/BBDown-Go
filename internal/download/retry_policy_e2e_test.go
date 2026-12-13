@@ -83,9 +83,13 @@ func TestDownload412WithExplicitUserAgentDoesNotRetry(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			var gets atomic.Int64
+			// HEAD 正常应答，让三步探测在第一步就拿到总长——否则 3.2.0 的探测回退会自己
+			// 再发两次 GET（Range 0-0 + 普通 GET），把「下载 GET 次数」的计数搅浑。
+			// 被测语义是下载请求本身不重试，因此让 GET 恒 412。
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodHead {
-					w.WriteHeader(http.StatusPreconditionFailed)
+					w.Header().Set("Content-Length", "10")
+					w.WriteHeader(http.StatusOK)
 					return
 				}
 				gets.Add(1)
@@ -115,9 +119,11 @@ func TestDownload412WithExplicitUserAgentDoesNotRetry(t *testing.T) {
 // → GET=3，本用例变红。
 func TestDownloadClientErrorFailsFastWithoutRetry(t *testing.T) {
 	var gets atomic.Int64
+	// HEAD 正常应答（总长 10），使三步探测一次成功；GET 恒 403 才是被测的确定性失败。
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
-			w.WriteHeader(http.StatusForbidden)
+			w.Header().Set("Content-Length", "10")
+			w.WriteHeader(http.StatusOK)
 			return
 		}
 		gets.Add(1)

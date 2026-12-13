@@ -20,6 +20,14 @@ import (
 func recordedServer(t *testing.T, name string, notFound bool, body []byte, order *[]string, mu *sync.Mutex) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			// 探测（t35 起三段回退：HEAD → Range GET → 普通 GET）必须在 HEAD 一步成功，
+			// 否则探测自己的 GET 会混进顺序断言（实测变成 [primary primary primary …]）。
+			// 探测回退本身由 probe_three_step_test.go 钉住，本文件只钉候选链顺序。
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		if r.Method == http.MethodGet {
 			mu.Lock()
 			*order = append(*order, name)

@@ -307,22 +307,27 @@ func TestDownloadFileStillSuppressesBarForSmallFileWhenProbeFails(t *testing.T) 
 }
 
 // TestDownloadFileSkipsCompleteWithoutControlFile 钉住「真完整照旧跳过」（t68 ③）：
-// 没有控制文件、大小相等 → 不发 GET、直接返回。
+// 没有控制文件、大小相等 → 不做下载 GET、直接返回。
+//
+// 注：3.2.0 起跳过路径会先发一次 GET Range: bytes=0-0 复核权威总长（上游 v1.7.12
+// VerifyExistingTargetAsync 同款），因此这里只允许**那一次**复核请求；磁盘内容刻意
+// 与远端同长但不同字节，若复核被误当成重新下载，产物就会被覆盖成 body。
 func TestDownloadFileSkipsCompleteWithoutControlFile(t *testing.T) {
 	body := []byte("0123456789")
 	srv, hits := newAria2TestServer(t, body)
 	dest := filepath.Join(t.TempDir(), "out.bin")
-	if err := os.WriteFile(dest, body, 0o644); err != nil {
+	local := []byte("ABCDEFGHIJ") // 同长不同内容：跳过时不得被改写
+	if err := os.WriteFile(dest, local, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cfg := DownloadConfig{Client: newTestClient(), RetryCount: 1, RetryDelayMs: 1}
 	if err := DownloadFile(context.Background(), srv.URL+"/a.m4s", dest, cfg); err != nil {
 		t.Fatalf("完整文件应当直接跳过：%v", err)
 	}
-	if n := atomic.LoadInt32(hits); n != 0 {
-		t.Errorf("真完整的文件不该重新下载，实际发了 %d 次 GET", n)
+	if n := atomic.LoadInt32(hits); n != 1 {
+		t.Errorf("真完整的文件只该有 1 次权威总长复核 GET，实际 %d 次", n)
 	}
-	if got, _ := os.ReadFile(dest); !bytes.Equal(got, body) {
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, local) {
 		t.Errorf("跳过时不该改动产物：%q", got)
 	}
 }

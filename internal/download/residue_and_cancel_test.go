@@ -257,8 +257,10 @@ func TestDownloadFileSkipCleansResidue(t *testing.T) {
 	if err := DownloadFile(context.Background(), srv.URL+"/a.bin", dest, cfg); err != nil {
 		t.Fatalf("完整文件应当跳过：%v", err)
 	}
-	if n := gets.Load(); n != 0 {
-		t.Errorf("完整文件不该重新下载，实际 %d 次 GET", n)
+	// 3.2.0 起跳过前会发一次 GET Range: bytes=0-0 复核权威总长（本站忽略 Range，
+	// 回 200 + Content-Length，与探测一致 → 判定可信），故允许且只允许这 1 次。
+	if n := gets.Load(); n != 1 {
+		t.Errorf("完整文件只该有 1 次权威总长复核 GET，实际 %d 次", n)
 	}
 	for _, gone := range []string{dest + ".tmp", dest + ".tmp.meta", dest + ".000.vclip"} {
 		if _, err := os.Stat(gone); !os.IsNotExist(err) {

@@ -31,10 +31,16 @@ func TestRetryLadderAttemptsMatchUpstream(t *testing.T) {
 	var heads, gets atomic.Int64
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
+			// 探测（t35 起是三段回退：HEAD → Range GET → 普通 GET）必须有一步能成功，
+			// 否则探测自己的 GET 会混进「轨道 GET 次数」里（实测 9 次下载 GET 变成 15）。
+			// 探测回退本身由 internal/download 的 probe_three_step_test.go 钉住；本用例
+			// 只钉两级重试的下载 GET 次数，所以让 HEAD 直接给出长度。
 			heads.Add(1)
-		} else {
-			gets.Add(1)
+			w.Header().Set("Content-Length", "10")
+			w.WriteHeader(http.StatusOK)
+			return
 		}
+		gets.Add(1)
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer cdn.Close()

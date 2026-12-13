@@ -408,6 +408,80 @@ func existingDownloadComplete(destPath string, remoteSize int64) bool {
 	return !hasAria2ControlFile(destPath)
 }
 
+// authoritativeSizeProbeTimeout 是「跳过前复核权威总长」单字节 GET 的独立超时
+// （上游 GetAuthoritativeSizeAsync 的 15s CancelAfter）。变量化便于测试收窄/注入。
+var authoritativeSizeProbeTimeout = 15 * time.Second
+
+// probeAuthoritativeSize 用 GET Range: bytes=0-0 读取资源的**权威总长**（上游
+// GetAuthoritativeSizeAsync）。HEAD 的 Content-Length 可能来自 CDN 缓存/占位，既有产物
+// 长度恰好等于该占位值时会被误判为「已完整下载」，把陈旧/截断文件报成成功。
+//
+// 返回 (0, nil) 表示**无法确认**权威总长（形态被拒/未声明总长/瞬时网络错误）——调用方必须
+// 退回纯长度跳过、绝不能删除既有文件；否则对 bytes 0-0/* 或分块响应的源，每次重跑都会误删
+// 一份完整文件。只有调用方 ctx 被取消才返回错误（真正的取消必须向上传播）。
+func probeAuthoritativeSize(ctx context.Context, url string, cfg DownloadConfig) (int64, error) {
+	client := cfg.Client.DownloadClient()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Range", "bytes=0-0")
+	if needsBilibiliReferer(url) {
+		req.Header.Set("Referer", "https://www.bilibili.com")
+	}
+	req.Header.Set("User-Agent", cfg.userAgent())
+
+	probeCtx, cancel := context.WithTimeout(ctx, authoritativeSizeProbeTimeout)
+	defer cancel()
+	resp, err := client.Do(req.WithContext(probeCtx))
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		util.LogDebug("权威大小复核失败，退回长度跳过: %v", err)
+		return 0, nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		util.LogDebug("权威大小复核被拒（HTTP %d），退回长度跳过", resp.StatusCode)
+		return 0, nil
+	}
+	// 206 的 Content-Range 尾段是权威总长；缺尾段（bytes 0-0/*）无法确认。
+	if total := rangeTotal(resp.Header.Get("Content-Range")); total > 0 {
+		return total, nil
+	}
+	// 服务器忽略 Range 返回 200：Content-Length 是完整响应的权威总长。
+	// 206 部分响应的 Content-Length 只是分片长度（bytes 0-0 时是 1），绝不能当总长。
+	if resp.StatusCode == http.StatusOK && resp.ContentLength > 0 {
+		return resp.ContentLength, nil
+	}
+	util.LogDebug("权威大小复核未声明资源总长，退回长度跳过")
+	return 0, nil
+}
+
+// verifyExistingTarget 在「目标已存在且长度 == 探测 size」时复核探测 size 是否可信
+// （上游 VerifyExistingTargetAsync / D-7）。返回 trustworthy=true 表示可以跳过下载；
+// 只有权威总长**已知且与探测不符**时才删除既有产物与续传清单，并返回权威总长供调用方继续
+// 下载——"无法确认"绝不删除文件。
+func verifyExistingTarget(ctx context.Context, url, destPath string, probedSize int64, cfg DownloadConfig) (bool, int64, error) {
+	known, err := probeAuthoritativeSize(ctx, url, cfg)
+	if err != nil {
+		return false, probedSize, err
+	}
+	if known <= 0 || known == probedSize {
+		return true, probedSize, nil
+	}
+	util.LogDebug("探测大小(%d)与权威大小(%d)不符，既有文件不可信，删除后完整重下", probedSize, known)
+	if rmErr := os.Remove(destPath); rmErr != nil && !os.IsNotExist(rmErr) {
+		util.LogDebug("删除不可信产物失败: %v", rmErr)
+	}
+	// 续传清单一并删掉：旧前缀对应的资源已被证伪，留着只会在下次被误当续传素材。
+	if rmErr := os.Remove(destPath + ".tmp.meta"); rmErr != nil && !os.IsNotExist(rmErr) {
+		util.LogDebug("删除续传清单失败: %v", rmErr)
+	}
+	return false, known, nil
+}
+
 // cleanupResidue 在「产物已完整、跳过下载」时回收各模式遗留的中间文件（t89，t82 评估 ③）。
 //
 // 删：
@@ -539,12 +613,23 @@ func DownloadFile(ctx context.Context, url, destPath string, cfg DownloadConfig)
 
 	pr, err := probeFile(ctx, url, cfg)
 	if err == nil && pr.size > 0 && existingDownloadComplete(destPath, pr.size) {
-		util.Log("%s 已存在, 跳过下载...", destPath)
-		// t89（t82 评估 ③）：产物已完整时顺手回收各模式遗留的中间文件，避免磁盘垃圾与
-		// 「下次又续到旧前缀」的困惑。**不删** dest.aria2（它存在就说明未完成，跳过分支根本
-		// 走不到这里），**不删** live 的会话目录（可能是用户唯一的恢复副本）。
-		cleanupResidue(destPath)
-		return nil
+		// 上游 D-7（v1.7.12 Q7）：HEAD 长度可能来自 CDN 缓存/占位，等长陈旧文件会被误判为
+		// 已完整。跳过前用 GET bytes=0-0 复核权威总长；只有**确认不符**才删文件重下，
+		// 复核失败/未知总长退回纯长度跳过（绝不误删有效文件）。
+		trustworthy, known, verifyErr := verifyExistingTarget(ctx, url, destPath, pr.size, cfg)
+		if verifyErr != nil {
+			return verifyErr
+		}
+		if trustworthy {
+			util.Log("%s 已存在, 跳过下载...", destPath)
+			// t89（t82 评估 ③）：产物已完整时顺手回收各模式遗留的中间文件，避免磁盘垃圾与
+			// 「下次又续到旧前缀」的困惑。**不删** dest.aria2（它存在就说明未完成，跳过分支根本
+			// 走不到这里），**不删** live 的会话目录（可能是用户唯一的恢复副本）。
+			cleanupResidue(destPath)
+			return nil
+		}
+		// 权威总长与探测值不符：既有产物已在上一步删除，按权威总长继续走下载路径。
+		pr.size = known
 	}
 	// 走到这里说明要么没有本地文件、要么大小不符、要么大小相符但旁边还有 aria2 控制文件
 	// （= 预分配出来的残件）。后一种情况必须走下载：交给 aria2c 续传，或由单/多线程从头覆盖。
@@ -594,32 +679,110 @@ func needsBilibiliReferer(url string) bool {
 	return !strings.Contains(url, "platform=android_tv_yst") && !strings.Contains(url, "platform=android")
 }
 
-// probeFile issues a HEAD request and returns content length, whether the
-// server advertises byte-range support, and validator headers for resume.
+// probeKind 是体积探测请求的形态，按上游 SizeProbeOrder 的顺序尝试：
+// HEAD → GET Range: bytes=0-0 → 不带 Range 的 GET。
+//
+// 背景（上游 v1.7.12 Q1）：海外源 upos-hz-mirrorakam.akamaized.net 只接受闭区间 Range，
+// HEAD、无 Range 的 GET、开放区间一律 403；镜像 upos-sz-mirrorcosov 对 HEAD/无 Range GET
+// 返回 567。旧实现只发 HEAD，非 2xx 直接判探测失败——「替换 host 失败后回退原地址」因此
+// 永远走不通（回退路径也要重新探测）。
+type probeKind int
+
+const (
+	probeByHead probeKind = iota
+	probeByRangedGet
+	probeByPlainGet
+)
+
+func (k probeKind) String() string {
+	switch k {
+	case probeByHead:
+		return "HEAD"
+	case probeByRangedGet:
+		return "GET Range: bytes=0-0"
+	default:
+		return "GET"
+	}
+}
+
+// probeTotalSize 从探测响应读取资源总长（上游 ReadProbeTotalSize）：206 只认
+// Content-Range 尾段——其 Content-Length 只是分片长度（bytes=0-0 时是 1），绝不能当总长；
+// 200/HEAD 用 Content-Length。无法确认时返回 <=0。
+func probeTotalSize(status int, header http.Header, contentLength int64) int64 {
+	if status == http.StatusPartialContent {
+		return rangeTotal(header.Get("Content-Range"))
+	}
+	return contentLength
+}
+
+// probeFile 按三种形态依次探测资源总长、Range 能力与资源校验器（上游
+// GetFileSizeAndHeadersAsync）：HEAD 优先（不传输响应体，连接可直接回池）；HEAD 被拒或
+// 未声明长度时回退 GET Range: bytes=0-0（总长取 206 Content-Range 尾段）；最后才是不带
+// Range 的 GET（总长取 Content-Length）。三形态全被拒才判探测失败，错误沿用最后一种形态
+// 的原因（便于定位是哪一步全灭了）。
 func probeFile(ctx context.Context, url string, cfg DownloadConfig) (probeResult, error) {
 	pr := probeResult{}
 	client := cfg.Client.DownloadClient()
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
-	if err != nil {
-		return pr, err
+	var lastErr error
+	for i := 0; i < 3; i++ {
+		kind := probeKind(i)
+		method := http.MethodGet
+		if kind == probeByHead {
+			method = http.MethodHead
+		}
+		req, err := http.NewRequestWithContext(ctx, method, url, nil)
+		if err != nil {
+			return pr, err
+		}
+		if kind == probeByRangedGet {
+			req.Header.Set("Range", "bytes=0-0")
+		}
+		if needsBilibiliReferer(url) {
+			req.Header.Set("Referer", "https://www.bilibili.com")
+		}
+		req.Header.Set("User-Agent", cfg.userAgent())
+
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil || i == 2 {
+				return pr, err
+			}
+			util.LogDebug("%s 探测失败（%v），改用下一种探测", kind, err)
+			continue
+		}
+		size := probeTotalSize(resp.StatusCode, resp.Header, resp.ContentLength)
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("%s 探测失败: HTTP %d", kind, resp.StatusCode)
+			if ctx.Err() != nil || i == 2 {
+				return pr, lastErr
+			}
+			util.LogDebug("%s 探测被拒（HTTP %d），改用下一种探测", kind, resp.StatusCode)
+			continue
+		}
+		etag := resp.Header.Get("ETag")
+		lastModified := resp.Header.Get("Last-Modified")
+		// 206 本身已证明 Range 可用；HEAD/200 只能看 Accept-Ranges。
+		ranges := resp.StatusCode == http.StatusPartialContent ||
+			strings.Contains(strings.ToLower(resp.Header.Get("Accept-Ranges")), "bytes")
+		resp.Body.Close()
+		if size <= 0 && i < 2 {
+			// 未声明长度（部分 CDN 对 HEAD 不给 Content-Length；Content-Range 为 bytes 0-0/*）：
+			// 换下一种探测；最后一种仍未知时按 0（未知）返回，交下载路径处理。
+			util.LogDebug("%s 探测未声明资源总长，改用下一种探测", kind)
+			continue
+		}
+		pr.size = size
+		pr.ranges = ranges
+		pr.etag = etag
+		pr.lastModified = lastModified
+		return pr, nil
 	}
-	if needsBilibiliReferer(url) {
-		req.Header.Set("Referer", "https://www.bilibili.com")
+	if lastErr == nil {
+		lastErr = fmt.Errorf("无法探测资源大小")
 	}
-	req.Header.Set("User-Agent", cfg.userAgent())
-	resp, err := client.Do(req)
-	if err != nil {
-		return pr, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return pr, fmt.Errorf("HEAD failed: HTTP %d", resp.StatusCode)
-	}
-	pr.size = resp.ContentLength
-	pr.ranges = strings.Contains(strings.ToLower(resp.Header.Get("Accept-Ranges")), "bytes")
-	pr.etag = resp.Header.Get("ETag")
-	pr.lastModified = resp.Header.Get("Last-Modified")
-	return pr, nil
+	return pr, lastErr
 }
 
 // singleDownload downloads with resume support: partial data goes to dest+".tmp"
