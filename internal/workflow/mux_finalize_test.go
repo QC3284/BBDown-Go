@@ -26,6 +26,8 @@ import (
 //   - "success"：把参数写进 argsFile，并把 "muxed" 写到最后一个参数（MuxAV 的 outPath）；
 //   - "failure"：只写参数并以 1 退出（混流失败）；
 //   - "empty"：写参数、创建一个 0 字节产物并以 0 退出（复刻「ffmpeg 成功但产物无效」）。
+//   - "inputcheck"：写参数后逐个校验 `-i` 的输入文件，缺失则以 3 退出；都齐才写 "muxed" 产物
+//     以 0 退出（复刻「ffmpeg 真的会读输入」：输入若在混流前被清理，混流必然失败）。
 //
 // 与 internal/muxer 既有的假执行器同款（POSIX shell 脚本 dump argv，Windows 跳过）。
 func installFakeFFmpeg(t *testing.T, behavior string) string {
@@ -44,6 +46,20 @@ func installFakeFFmpeg(t *testing.T, behavior string) string {
 		body = "#!/bin/sh\n" + writeArgs + "exit 1\n"
 	case "empty":
 		body = "#!/bin/sh\n" + writeArgs + "for last; do :; done\n: > \"$last\"\nexit 0\n"
+	case "inputcheck":
+		// ffmpeg 的输入都是 `-i <path>` 的取值；最后一个参数是 outPath。
+		// 任一输入缺失就复刻 ffmpeg 读取失败（退出码 3），从而把「混流时输入必须仍在」变成行为断言。
+		body = "#!/bin/sh\n" + writeArgs +
+			"prev=\n" +
+			"for arg; do\n" +
+			"  if [ \"$prev\" = \"-i\" ] && [ ! -f \"$arg\" ]; then\n" +
+			"    echo \"fake ffmpeg: missing input $arg\" >&2\n" +
+			"    exit 3\n" +
+			"  fi\n" +
+			"  prev=\"$arg\"\n" +
+			"done\n" +
+			"for last; do :; done\n" +
+			"printf 'muxed' > \"$last\"\nexit 0\n"
 	default:
 		t.Fatalf("未知假 ffmpeg 行为 %q", behavior)
 	}
@@ -276,5 +292,59 @@ func TestDownloadOnePageCancelAfterCommitStillSucceeds(t *testing.T) {
 	requireNoMuxingResidues(t, "out.m4a")
 	if !strings.Contains(out, "下载P1完毕") {
 		t.Errorf("提交后取消仍应打印下载完毕，终端输出:\n%s", out)
+	}
+}
+
+// TestMuxPageProductInputsPresentAtMuxTime 钉住验收①「混流输入保留至提交」（qa task-57 F2-1）：
+// 假 ffmpeg 会真的校验 `-i` 输入是否存在（behavior "inputcheck"），因此「混流启动时输入已被清理」
+// 必然让本用例失败；同时钉住成功路径的输入清理（提交后轨道不得留在工作目录）。
+//
+// 变异验证：在 muxAV 之前插入 cleanupMuxInputs（M6）→ 假 ffmpeg 读不到输入、用例红；
+// 删掉成功路径的 cleanupMuxInputs（M5）→ 输入残留、用例红。
+func TestMuxPageProductInputsPresentAtMuxTime(t *testing.T) {
+	installFakeFFmpeg(t, "inputcheck")
+	wf, page, savePath, videoPath, audioPath, materials := muxFinalizeFixture(t)
+	if ok := wf.muxPageProduct(context.Background(), page, savePath, videoPath, audioPath, "desc", "title", "", "", "chi", nil, materials, 0, false); !ok {
+		t.Fatalf("输入齐全时混流应当成功，失败记录: %+v", wf.pageFailure)
+	}
+	requireFileContent(t, savePath, "muxed")
+	// 一测双钉：混流前输入必须仍在（否则上面的 ok 会因假 ffmpeg 退出码 3 变 false），
+	// 提交后输入必须清理。
+	requireMissingFile(t, videoPath)
+	requireMissingFile(t, audioPath)
+	requireMissingFile(t, materials[0].Path)
+	requireNoMuxingResidues(t, savePath)
+}
+
+// TestMuxPageProductRenameFailureCleansInputs 钉住提交（rename）失败路径：输入同样必须清理
+// （否则重跑会复用未验证轨道，上游 e21b406 的动机），失败记「混流」阶段，原路径状态不被破坏。
+//
+// 跨平台判据：让 savePath 指向一个已存在的**目录**，rename(file, dir) 在 unix/windows 都必然失败
+// （不依赖权限位、符号链接创建能力或路径字符串比较）。
+//
+// 变异验证：删掉 rename 失败分支的 cleanupMuxInputs（M3）→ 输入残留、用例红。
+func TestMuxPageProductRenameFailureCleansInputs(t *testing.T) {
+	installFakeFFmpeg(t, "inputcheck")
+	wf, page, savePath, videoPath, audioPath, materials := muxFinalizeFixture(t)
+	// 用同名目录占据产物路径：rename 到已存在目录在三个平台都会失败。
+	if err := os.Remove(savePath); err != nil {
+		t.Fatalf("删除夹具旧产物失败: %v", err)
+	}
+	saveDir := savePath
+	if err := os.Mkdir(saveDir, 0o755); err != nil {
+		t.Fatalf("创建同名目录失败: %v", err)
+	}
+	if ok := wf.muxPageProduct(context.Background(), page, saveDir, videoPath, audioPath, "desc", "title", "", "", "chi", nil, materials, 0, false); ok {
+		t.Fatal("产物路径被目录占据时 muxPageProduct 必须返回 false")
+	}
+	if wf.pageFailure == nil || wf.pageFailure.Stage != pageStageMux || !strings.Contains(wf.pageFailure.Reason, "合并产物落盘失败") {
+		t.Fatalf("rename 失败必须记入混流阶段: %+v", wf.pageFailure)
+	}
+	requireMissingFile(t, videoPath)
+	requireMissingFile(t, audioPath)
+	requireMissingFile(t, materials[0].Path)
+	requireNoMuxingResidues(t, saveDir)
+	if stat, err := os.Stat(saveDir); err != nil || !stat.IsDir() {
+		t.Fatalf("产物路径上的目录不应被破坏: stat=%v err=%v", stat, err)
 	}
 }
