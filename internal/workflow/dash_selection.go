@@ -42,8 +42,10 @@ type dashTrackChoice[TI comparable] struct {
 type dashTrackSelection struct {
 	video *dashTrackChoice[videoTrackIdentity]
 	audio *dashTrackChoice[audioTrackIdentity]
-	// dubbingAudioIndex 是菜单里选中的音频下标原值。配音/背景音轨用它索引：重试重新绑定后
-	// aIndex 可能变化，但配音轨列表不随页面重试重排（上游 DubbingAudioIndex 同此语义）。
+	// dubbingAudioIndex 是菜单里选中的音频下标原值，只有配音轨（RoleAudioList）用它索引：
+	// 页重试按身份重新绑定后 aIndex 可能指向新列表里的不同位置，但配音轨的独立列表并不随之重排
+	// （上游 DubbingAudioIndex 同此语义）。背景音轨不经过这里——本仓下载全部背景音轨，
+	// 上游按 extraAudioIndex 只选一条（既有差异，见 §4.83）。
 	dubbingAudioIndex int
 }
 
