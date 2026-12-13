@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -79,6 +80,14 @@ type Workflow struct {
 	// nil -> downloadOnePage). It exists so the page loop's aggregation/error
 	// behavior can be tested without a live API.
 	pageDownloadFn func(ctx context.Context, page entity.Page) bool
+
+	// workspaceRoot is the absolute base directory of page workspaces ("<aid>/"),
+	// captured once per Run right after applyConfig. The C7 workspace lock keys on
+	// it so a relative "<aid>/" is not re-resolved against whatever CWD happens to
+	// be current when a concurrent serve task starts its page. Test harnesses that
+	// call downloadOnePage directly leave it empty and the lock falls back to
+	// os.Getwd() at acquisition time.
+	workspaceRoot string
 
 	// PageFailures collects one structured record per failed page of the last run
 	// (task-16, UI Gap2-A). Filled by the page loop after downloadOnePage returns
@@ -268,6 +277,9 @@ func (w *Workflow) Run(ctx context.Context) error {
 	if err := w.applyConfig(); err != nil {
 		return err
 	}
+	// applyConfig 可能已按 --work-dir chdir；在这里锁定本任务的工作区基准目录，
+	// 后续页面的 "<aid>/" 锁键都相对它解析（C7，上游 4317c6b）。
+	w.captureWorkspaceRoot()
 
 	// Load credentials from data files
 	if err := w.loadCredentials(); err != nil {
@@ -577,6 +589,18 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 	// 「没有可下字幕」绝不能报成 ✔。其余侧车（弹幕/封面）交给 download.SidecarStatus。
 	w.sidecar = download.NewSidecarStatus(downloadSidecarLabels(w.Cfg)...)
 	w.subsCache = make(map[string][]entity.Subtitle)
+
+	// C7（上游 4317c6b）：同一 aid 的所有分P共用 "<aid>/" 工作目录（封面、轨道临时
+	// 文件、清理范围）。serve 的并发任务同时处理同一 aid 时，一个分P 的
+	// os.RemoveAll(page.Aid) 会删掉另一个分P 正在写的轨道。因此整页持有 workspace
+	// 锁：入口处先取、defer 释放，覆盖重试循环与所有提前返回；产品锁（savePath）
+	// 在它内层获取，锁序恒为 workspace -> product，任何新代码都不得反向获取。
+	releaseWorkspace, werr := w.lockWorkspace(ctx, page.Aid)
+	if werr != nil {
+		// 等待锁期间被取消：该页尚未开始，也不记失败（runPageLoop 看到 ctx.Err() 直接返回）。
+		return false
+	}
+	defer releaseWorkspace()
 
 	// The product lock is taken once for the whole page and released when this
 	// function returns. Acquiring it per attempt deadlocked the retry path: the
@@ -2032,6 +2056,19 @@ func (w *Workflow) applyConfig() error {
 	return nil
 }
 
+// captureWorkspaceRoot records the absolute directory page workspaces ("<aid>/")
+// are created under. Called once per Run right after applyConfig: --work-dir may
+// chdir, and serve tasks can carry different work dirs, so the C7 workspace lock
+// must not re-resolve a relative "<aid>/" against whatever CWD is current when a
+// concurrent task starts its page.
+func (w *Workflow) captureWorkspaceRoot() {
+	root, err := os.Getwd()
+	if err != nil {
+		return
+	}
+	w.workspaceRoot = root
+}
+
 // handleConflictingOptions resolves mutually exclusive CLI options.
 func (w *Workflow) handleConflictingOptions() {
 	if w.Cfg.Interactive {
@@ -2666,42 +2703,144 @@ func (p *pageLock) unlock() {
 	}
 }
 
-// pathLocks serialise downloads that target the same product. Two concurrent
-// tasks (serve tasks, or a batch command) would otherwise both pass the
-// "already exists" check, download the same media twice, and have the loser
-// overwrite the winner's finished file.
-var (
-	pathLocksMu sync.Mutex
-	pathLocks   = map[string]*pathLock{}
+// lockScope separates the two lock layers (upstream 4317c6b's PathLockScope):
+// the product file lock (one output file) and the aid workspace lock (the shared
+// "<aid>/" directory holding the cover, track temp files and cleanup range of
+// every page of a submission). Keys from different scopes never collide even
+// when their strings are identical.
+type lockScope int
+
+const (
+	lockScopeFile lockScope = iota
+	lockScopeWorkspace
 )
 
+type pathLockKey struct {
+	path  string
+	scope lockScope
+}
+
+// pathLocks serialise downloads that target the same product or the same aid
+// workspace. Two concurrent tasks (serve tasks, or a batch command) would
+// otherwise both pass the "already exists" check and download the same media
+// twice (loser overwrites the winner), or one page would remove the aid
+// directory another page is still writing into.
+var (
+	pathLocksMu sync.Mutex
+	pathLocks   = map[pathLockKey]*pathLock{}
+)
+
+// pathLock is a channel-based lock so a waiter can abandon the wait when the
+// context is cancelled (upstream 4317c6b waits with WaitAsync(token); the old
+// sync.Mutex wait could not be interrupted). held has capacity 1: a token in it
+// means the lock is held. refs counts holders plus waiters, so the entry is
+// dropped once nobody is interested and a cancelled waiter leaves no entry.
 type pathLock struct {
-	mu   sync.Mutex
+	held chan struct{}
 	refs int
 }
 
-// lockPath takes the lock for path and returns the release function. Unrelated
-// paths never contend, and the entry is dropped once the last holder leaves.
-func lockPath(path string) func() {
+// acquirePathLock registers interest in key and waits for the lock, or returns
+// ctx.Err() without acquiring it. On success release must be called exactly once.
+func acquirePathLock(ctx context.Context, key pathLockKey) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	pathLocksMu.Lock()
-	l, ok := pathLocks[path]
+	l, ok := pathLocks[key]
 	if !ok {
-		l = &pathLock{}
-		pathLocks[path] = l
+		l = &pathLock{held: make(chan struct{}, 1)}
+		pathLocks[key] = l
 	}
 	l.refs++
 	pathLocksMu.Unlock()
 
-	l.mu.Lock()
-	return func() {
-		l.mu.Unlock()
-		pathLocksMu.Lock()
-		l.refs--
-		if l.refs == 0 {
-			delete(pathLocks, path)
-		}
-		pathLocksMu.Unlock()
+	select {
+	case l.held <- struct{}{}:
+		return func() {
+			<-l.held
+			releasePathLockRef(key, l)
+		}, nil
+	case <-ctx.Done():
+		releasePathLockRef(key, l)
+		return nil, ctx.Err()
 	}
+}
+
+// releasePathLockRef drops one holder/waiter reference and removes the entry
+// when the last one leaves, so the registry never keeps dead keys.
+func releasePathLockRef(key pathLockKey, l *pathLock) {
+	pathLocksMu.Lock()
+	l.refs--
+	if l.refs == 0 {
+		delete(pathLocks, key)
+	}
+	pathLocksMu.Unlock()
+}
+
+// lockPath takes the file-scope lock for one product path and returns the
+// release function. Unrelated paths never contend, and the entry is dropped
+// once the last holder leaves. The wait is deliberately not cancellable: the
+// product lock is taken once per page inside the workspace lock and released
+// when the page returns.
+func lockPath(path string) func() {
+	release, err := acquirePathLock(context.Background(), productLockKey(path))
+	if err != nil {
+		// context.Background() can never be cancelled; keep the old signature.
+		return func() {}
+	}
+	return release
+}
+
+// productLockKey normalises a product path into a file-scope key.
+func productLockKey(path string) pathLockKey {
+	return pathLockKey{path: normalizeLockPath(path), scope: lockScopeFile}
+}
+
+// lockWorkspace serialises execution of every page of one aid. The key is the
+// absolute "<aid>/" workspace under w.workspaceRoot (captured in Run right after
+// applyConfig), so "./1", "1" and relative/absolute mixtures map to one lock,
+// and two serve tasks with different --work-dir do not share a key by accident.
+func (w *Workflow) lockWorkspace(ctx context.Context, aid string) (func(), error) {
+	root := w.workspaceRoot
+	if root == "" {
+		// Workflow instances driven directly (test harnesses): resolve against the
+		// current directory, exactly like the page code does with "<aid>/".
+		if cwd, err := os.Getwd(); err == nil {
+			root = cwd
+		}
+	}
+	return acquirePathLock(ctx, workspaceLockKey(root, aid))
+}
+
+// workspaceLockKey builds the workspace-scope key for aid under root. A blank
+// aid still gets a stable key (upstream 4317c6b normalises it to "<empty>").
+func workspaceLockKey(root, aid string) pathLockKey {
+	name := strings.TrimSpace(aid)
+	if name == "" {
+		return pathLockKey{path: "<empty>", scope: lockScopeWorkspace}
+	}
+	base := name
+	if root != "" && !filepath.IsAbs(name) {
+		base = filepath.Join(root, name)
+	}
+	if abs, err := filepath.Abs(base); err == nil {
+		base = abs
+	}
+	return pathLockKey{path: normalizeLockPath(base), scope: lockScopeWorkspace}
+}
+
+// normalizeLockPath folds the platform differences that would otherwise let one
+// directory look like two lock keys: separators are cleaned and Windows paths are
+// lower-cased (upstream 4317c6b's GetFullPath + Windows fold). Both lock scopes
+// use it so the two layers agree on what "the same path" means.
+func normalizeLockPath(path string) string {
+	normalized := filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		normalized = strings.ToLower(normalized)
+	}
+	return normalized
 }
 
 // archiveReadBufferSize 是归档查找的固定读缓冲（上游 5be87f3 的 ArchiveReadBufferSize）。
