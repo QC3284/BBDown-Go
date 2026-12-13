@@ -6,6 +6,24 @@ import (
 	"unicode"
 )
 
+// withTempStoreRoot 把映射/清单指到临时目录：PlanSubDirs 会落盘，不能碰包目录。
+func withTempStoreRoot(t *testing.T) {
+	t.Helper()
+	prev := StoreRoot
+	StoreRoot = t.TempDir()
+	t.Cleanup(func() { StoreRoot = prev })
+}
+
+// mustPlanSubDirs 调 PlanSubDirs 并把错误转成当场失败。
+func mustPlanSubDirs(t *testing.T, subs []Subscription) map[string]string {
+	t.Helper()
+	plan, err := PlanSubDirs(subs)
+	if err != nil {
+		t.Fatalf("PlanSubDirs: %v", err)
+	}
+	return plan
+}
+
 // ---- t47 ① --per-sub-dir 的目录规划 ----
 
 // TestSubDirNamePrecedenceAndSanitize 钉住目录名的取值顺序与净化：
@@ -61,7 +79,8 @@ func TestPlanSubDirsDedupesSameName(t *testing.T) {
 		{Target: "mid:3", Name: "同一个UP"},
 		{Target: "mid:4", Name: "独一份"},
 	}
-	plan := PlanSubDirs(subs)
+	withTempStoreRoot(t)
+	plan := mustPlanSubDirs(t, subs)
 	want := map[string]string{
 		"mid:1": "同一个UP",
 		"mid:2": "同一个UP-2",
@@ -77,7 +96,9 @@ func TestPlanSubDirsDedupesSameName(t *testing.T) {
 		t.Errorf("规划结果条数 = %d, want %d", len(plan), len(want))
 	}
 
-	collide := PlanSubDirs([]Subscription{
+	// 换一个空映射：持久化映射会跨调用累积已分配槽位（正是下面新用例要钉的语义）。
+	withTempStoreRoot(t)
+	collide := mustPlanSubDirs(t, []Subscription{
 		{Target: "t1", Name: "x"},
 		{Target: "t2", Name: "x"},
 		{Target: "t3", Name: "x-2"},
@@ -86,11 +107,13 @@ func TestPlanSubDirsDedupesSameName(t *testing.T) {
 		t.Errorf("与真名 x-2 撞车时应当继续让开，实际 %v", collide)
 	}
 
-	dup := PlanSubDirs([]Subscription{{Target: "t", Name: "n"}, {Target: "t", Name: "别的"}})
+	withTempStoreRoot(t)
+	dup := mustPlanSubDirs(t, []Subscription{{Target: "t", Name: "n"}, {Target: "t", Name: "别的"}})
 	if len(dup) != 1 || dup["t"] != "n" {
 		t.Errorf("同一 target 应当只规划一次并保留先出现的名字，实际 %v", dup)
 	}
-	if got := PlanSubDirs(nil); len(got) != 0 {
+	withTempStoreRoot(t)
+	if got := mustPlanSubDirs(t, nil); len(got) != 0 {
 		t.Errorf("空输入应当返回空表，实际 %v", got)
 	}
 }

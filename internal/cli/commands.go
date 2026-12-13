@@ -476,10 +476,16 @@ func runSubCheck(cmd *cobra.Command, args []string) error {
 
 	factory := fetcher.NewFactory(client, cfg.UseIntlAPI, wbi, cfg.Cookie, cfg.Host, cfg.EpHost, cfg.AccessToken)
 	// --per-sub-dir 的目录规划在这里做一次（订阅集合此时已去重，规划结果整轮复用）：
-	// 净化后重名的订阅按顺序拿 -2/-3，规划是纯函数，离线可逐字断言。
+	// 已有 target 沿用 BBDownSubscriptions.directories.json 里的持久化分配，新 target
+	// 按顺序拿空闲槽位（净化后重名 → -2/-3）。映射损坏时中止，不退回每轮重算——
+	// 重算会让所有订阅拿回「第一次」的目录名，历史产物散落在旧目录里。
 	runOpts := subCheckRunOptions{PerSubDir: optSubCheckPerSubDir, FullScan: optSubCheckFullScan}
 	if runOpts.PerSubDir {
-		runOpts.SubDirs = substore.PlanSubDirs(subs)
+		dirs, err := substore.PlanSubDirs(subs)
+		if err != nil {
+			return err
+		}
+		runOpts.SubDirs = dirs
 	}
 	deps := defaultSubCheckDepsWith(cfg, client, factory, subCheckWbi, runOpts)
 

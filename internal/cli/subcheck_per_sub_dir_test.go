@@ -14,6 +14,16 @@ import (
 	"github.com/QC3284/BBDown-Go/internal/util"
 )
 
+// mustPlanSubDirs 调 substore.PlanSubDirs 并把映射错误转成当场失败。
+func mustPlanSubDirs(t *testing.T, subs []substore.Subscription) map[string]string {
+	t.Helper()
+	plan, err := substore.PlanSubDirs(subs)
+	if err != nil {
+		t.Fatalf("substore.PlanSubDirs: %v", err)
+	}
+	return plan
+}
+
 // ---- t47：--per-sub-dir / 增量扫描（fetchResolved）/ --full-scan 的编排回归 ----
 //
 // 这三件事都在 subCheckDeps 的可注入边界上，用例因此不碰真网、不写包目录：
@@ -22,6 +32,7 @@ import (
 // TestSubCheckWorkDirLayout 逐字钉住 --per-sub-dir 的目录布局：
 // 关闭（plan 为空）时就是 work-dir 原样；打开时是 <work-dir>/<订阅名>（重名带 -2）。
 func TestSubCheckWorkDirLayout(t *testing.T) {
+	setSubStoreRoot(t, t.TempDir()) // PlanSubDirs 会写持久化映射，不能碰包目录
 	wd := filepath.Join("work")
 	subA := substore.Subscription{Target: "mid:1", Name: "UP-A"}
 	subB := substore.Subscription{Target: "mid:2", Name: "UP-A"}
@@ -30,7 +41,7 @@ func TestSubCheckWorkDirLayout(t *testing.T) {
 	if got := subCheckWorkDir(wd, nil, subA); got != wd {
 		t.Errorf("默认关闭时工作目录应当是 %q，实际 %q", wd, got)
 	}
-	plan := substore.PlanSubDirs([]substore.Subscription{subA, subB, subC})
+	plan := mustPlanSubDirs(t, []substore.Subscription{subA, subB, subC})
 	if got := subCheckWorkDir(wd, plan, subA); got != filepath.Join(wd, "UP-A") {
 		t.Errorf("第一条订阅的目录 = %q, want %q", got, filepath.Join(wd, "UP-A"))
 	}
@@ -46,7 +57,7 @@ func TestSubCheckWorkDirLayout(t *testing.T) {
 	}
 	// 净化后的目录名里不含分隔符：整条路径只有 work-dir 与一层订阅目录。
 	dirty := substore.Subscription{Target: "mid:7", Name: "a/b"}
-	got := subCheckWorkDir(wd, substore.PlanSubDirs([]substore.Subscription{dirty}), dirty)
+	got := subCheckWorkDir(wd, mustPlanSubDirs(t, []substore.Subscription{dirty}), dirty)
 	if filepath.Dir(got) != wd {
 		t.Errorf("订阅目录必须是 work-dir 的直接子目录：%q（work-dir=%q）", got, wd)
 	}
@@ -158,7 +169,7 @@ func TestSubCheckPerSubDirWithSinceAndConcurrency(t *testing.T) {
 		{Target: "mid:2", Name: "UP-A"}, // 同名 → 目录应当让开成 UP-A-2
 	}
 	now := time.Now()
-	plan := substore.PlanSubDirs(subs)
+	plan := mustPlanSubDirs(t, subs)
 	wd := filepath.Join("work")
 
 	pages := map[string]*entity.VInfo{

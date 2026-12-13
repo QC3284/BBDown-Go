@@ -1214,3 +1214,17 @@ SubtitleItem{lan=3,lanDoc=4,subtitleUrl=5}）。只手解三个字段（手写 v
   CLI `internal/cli/batchfailure.go` 负责纯格式化与门控打印。用例 internal/workflow/page_failure_test.go、
   internal/cli/batchfailure_test.go；变异验证（编辑器改回）逐项变红：撤 `PageFailures` 收集 / 撤清单门控 /
   撤单P 子行抑制 / 撤宽度封顶。
+### 4.82 第七十七轮：--per-sub-dir 目录映射持久化（3.2.0 F，上游 v1.7.9 2d/2g）
+
+- **行为对齐上游 v1.7.9 2d/2g（有意对齐）**：订阅目录映射独立持久化于 StoreRoot 下
+  `BBDownSubscriptions.directories.json`；已删订阅的目录名槽位永久保留（重算不复用）；映射文件缺失且
+  存在隔离副本时硬失败（宁可中止也不再静默重算导致目录漂移）。用户价值：重启/升级后各订阅的
+  `--per-sub-dir` 目录保持稳定，不会因重算挪位。
+- **有意偏离：目录名校验复用 `util.SanitizePathSegment`**（上游用 `PathUtil.GetValidFileName`）。
+  跨平台路径决策集中在我们自己的函数一处；上游 `_` 替换与我们的空名契约差异已有登记，不重复引入第二套校验。
+- **有意偏离：损坏映射的报错带原因**（上游固定一句），并把映射隔离为 `.corrupt-*` 副本后原文件删除；
+  硬失败文案包含「缺失/隔离副本/恢复」提示。
+- **实现接缝**：`internal/substore/subdir.go` 的 `loadDirectoryMap` / `PlanSubDirs`（返回 `(map, error)`，
+  `atomicWrite` 仅在新增条目时落盘）；`internal/cli/commands.go` 的 runSubCheck 传播错误并在调度前中止。
+  用例 internal/substore/subdir_store_test.go、internal/cli/subcheck_isolated_test.go；
+  变异验证（编辑器改回）：撤隔离副本硬失败分支 / 撤映射保留（每轮重算）均红。
