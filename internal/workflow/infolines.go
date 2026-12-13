@@ -584,7 +584,7 @@ var subtitleFetcher = util.GetSubtitles
 // subtitlesFor 取本页字幕清单并缓存：显示阶段（v3 的「字幕: …」行）与下载阶段共用同一次请求。
 // 未启用字幕时返回 nil 且**不发请求**（与 enabledSidecars 的字幕条件逐条对应）。
 func (w *Workflow) subtitlesFor(ctx context.Context, page entity.Page) []entity.Subtitle {
-	if w.Cfg.SkipSubtitle || w.Cfg.DanmakuOnly || w.Cfg.CoverOnly || w.Cfg.OnlyShowInfo {
+	if !w.subtitlesEnabled() {
 		return nil
 	}
 	if w.subsCache == nil {

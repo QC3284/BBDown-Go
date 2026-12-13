@@ -392,6 +392,14 @@ func SubtitleSelection() ([]string, AISubtitlePolicy) {
 // subtitleSelection 内部别名（t78 原有调用点）。
 func subtitleSelection() ([]string, AISubtitlePolicy) { return SubtitleSelection() }
 
+// ApplySubtitleSelection 把同一层选择筛选暴露给拿不到 GetSubtitles 的调用方：
+// 3.2.0 J（上游 v1.7.11 c202c83）的播放器元数据请求会和章节共用一次响应直接带回
+// web 字幕清单，那条路径也必须吃到 --subtitle-language / --ai-subtitle-policy，
+// 否则登录态用户会绕过 t78 的筛选。
+func ApplySubtitleSelection(subs []entity.Subtitle) []entity.Subtitle {
+	return applySubtitleSelection(subs)
+}
+
 // applySubtitleSelection 在 GetSubtitles 返回前应用选择（两个开关都未设时原样返回）。
 func applySubtitleSelection(subs []entity.Subtitle) []entity.Subtitle {
 	languages, policy := subtitleSelection()

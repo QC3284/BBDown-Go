@@ -67,14 +67,16 @@ func newPageFailureHarness(t *testing.T, pageCount int) *pageFailureHarness {
 	fetchVideoInfo = func(ctx context.Context, f fetcher.Fetcher, aidOri string) (*entity.VInfo, error) {
 		return &entity.VInfo{Title: "多P稿件", PagesInfo: pages}, nil
 	}
-	origPoints := fetchPointsFunc
-	fetchPointsFunc = func(ctx context.Context, client *util.HTTPClient, cid, aid string) []entity.ViewPoint {
-		return nil
+	// 3.2.0 J：章节与 web 字幕合并成一次播放器元数据请求；这两个基座是 AudioOnly+--skip-mux，
+	// 门槛本来就不会发请求，换掉接缝只是防止日后门槛变动把用例拖到真实网络。
+	origMetadata := playerMetadataFunc
+	playerMetadataFunc = func(ctx context.Context, client *util.HTTPClient, cid, aid string, needChapters, needSubtitles bool) playerMetadata {
+		return playerMetadata{}
 	}
 	t.Cleanup(func() {
 		appDirFunc = origAppDir
 		fetchVideoInfo = origFetch
-		fetchPointsFunc = origPoints
+		playerMetadataFunc = origMetadata
 	})
 	return h
 }

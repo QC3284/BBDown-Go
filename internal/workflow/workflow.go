@@ -631,14 +631,10 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 	var selectedDfn string
 
 	for retry := 0; retry < pageRetryLimit; retry++ {
-		// Fetch chapter/view points (upstream FetchPointsAsync; failure degrades
-		// to a warning and an empty chapter list).
-		//
-		// -I 只打印流信息，章节不会进产物（混流在 OnlyShowInfo 之前就返回了）：这条
-		// player/wbi/v2 请求纯属浪费，单次解析的 5 个 GET 里它占一个（优化，见 ROADMAP O2）。
-		if !w.Cfg.OnlyShowInfo {
-			page.Points = fetchPointsFunc(ctx, w.HTTPClient, page.Cid, page.Aid)
-		}
+		// 章节与（登录态）web 字幕共用一次播放器元数据请求（上游 v1.7.11 c202c83，3.2.0 J）。
+		// 门槛在 fetchPagePlayerMetadata 里：-I/--skip-mux/--sub-only/--danmaku-only/
+		// --cover-only 不需要章节，-I 与匿名/INTL 也不走 web 字幕，都不该白发这条请求。
+		w.fetchPagePlayerMetadata(ctx, &page)
 
 		// Parse tracks
 		result, err := p.ExtractTracks(ctx, aidOri, page.Aid, page.Cid, page.Epid,
@@ -1583,46 +1579,6 @@ func (w *Workflow) decryptDrm(ctx context.Context, result *entity.ParsedResult, 
 		util.Log("音频解密完成")
 	}
 	return nil
-}
-
-// fetchPointsFunc 是给用例留的接缝：fetchPoints 的 URL 硬编码 api.bilibili.com（与上游一致），
-// 用例无法用假服务器拦下它，替换这个变量即可在不联网的前提下断言「-I 不抓章节」。
-var fetchPointsFunc = fetchPoints
-
-// fetchPoints fetches chapter/view points for a page (upstream FetchPointsAsync).
-// Failures degrade to a warning and an empty list.
-func fetchPoints(ctx context.Context, client *util.HTTPClient, cid, aid string) []entity.ViewPoint {
-	var points []entity.ViewPoint
-	api := fmt.Sprintf("https://api.bilibili.com/x/player/wbi/v2?cid=%s&aid=%s", cid, aid)
-	resp, err := client.GetWebSource(ctx, api)
-	if err != nil {
-		return points
-	}
-	var root map[string]interface{}
-	if err := json.Unmarshal([]byte(resp), &root); err != nil {
-		util.LogWarn("获取章节信息失败 (cid=%s, aid=%s): %v", cid, aid, err)
-		return points
-	}
-	data, ok := root["data"].(map[string]interface{})
-	if !ok {
-		return points
-	}
-	viewPoints, ok := data["view_points"].([]interface{})
-	if !ok {
-		return points
-	}
-	for _, vp := range viewPoints {
-		vm, ok := vp.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		points = append(points, entity.ViewPoint{
-			Title: getStr(vm, "content"),
-			Start: getInt(vm, "from"),
-			End:   getInt(vm, "to"),
-		})
-	}
-	return points
 }
 
 // sleepCtxLocal sleeps with context awareness (workflow-local variant).
