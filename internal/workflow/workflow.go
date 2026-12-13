@@ -117,6 +117,13 @@ func InitSession(ctx context.Context, cfg *config.MyOption, client *util.HTTPCli
 	return w.sessionWbi, nil
 }
 
+// fetchVideoInfo 拉取稿件元数据。做成变量接缝：Run 的整链路用例（分P筛选 × 归档）
+// 需要一份合成的 PagesInfo，而真实 fetcher 直连 API（上游用 FakeBilibiliApiServer 测同一层）。
+// 生产恒为 f.Fetch。
+var fetchVideoInfo = func(ctx context.Context, f fetcher.Fetcher, aidOri string) (*entity.VInfo, error) {
+	return f.Fetch(ctx, aidOri)
+}
+
 // Run executes the complete download workflow.
 func (w *Workflow) Run(ctx context.Context) error {
 	// 每次运行都是一份新的播放列表：Workflow 复用（同一进程连跑多个地址）时不能把上一次的产物带进来。
@@ -178,14 +185,14 @@ func (w *Workflow) Run(ctx context.Context) error {
 	// Fetch video info
 	factory := fetcher.NewFactory(w.HTTPClient, w.Cfg.UseIntlAPI, w.sessionWbi, w.Cfg.Cookie, w.Cfg.Host, w.Cfg.EpHost, w.Cfg.AccessToken)
 	f := factory.Create(aidOri)
-	vInfo, err := f.Fetch(ctx, aidOri)
+	vInfo, err := fetchVideoInfo(ctx, f, aidOri)
 	if err != nil {
 		// Fallback EP→cheese
 		if strings.HasPrefix(aidOri, "ep:") {
 			util.LogWarn("未找到此 EP/SS 对应番剧信息, 正在尝试按课程查找...")
 			cheeseID := strings.Replace(aidOri, "ep:", "cheese:", 1)
 			cf := factory.Create(cheeseID)
-			vInfo, err = cf.Fetch(ctx, cheeseID)
+			vInfo, err = fetchVideoInfo(ctx, cf, cheeseID)
 			aidOri = cheeseID
 		}
 		if err != nil {
@@ -265,14 +272,10 @@ func (w *Workflow) Run(ctx context.Context) error {
 	}
 	parserInst := parser.NewParser(w.HTTPClient, parserCfg)
 
-	// Only pages that still need downloading take part in archiving.
-	var archiveAids []string
-	for _, p := range pagesInfo {
-		if !w.checkAidArchived(p.Aid) {
-			archiveAids = append(archiveAids, p.Aid)
-		}
-	}
-	tracker := NewArchiveTracker(archiveAids)
+	// 归档按「整个稿件」计数，因此必须用 vInfo.PagesInfo（全部分P）而不是上面分P筛选后的
+	// pagesInfo：筛选只决定本次处理哪些页，未处理的页让 aid 保持未完成——否则只选一部分分P
+	// 就会提前把整个稿件记为已下载（上游 v1.7.10 173e441）。-I 不参与归档。
+	tracker := w.archiveTrackerForRun(vInfo.PagesInfo)
 
 	var failedPages []int
 	for _, page := range pagesInfo {
@@ -294,9 +297,10 @@ func (w *Workflow) Run(ctx context.Context) error {
 		}
 		util.Log("开始解析P%d: %s... (%d of %d)", page.Index, page.Aid, idx, pagesCount)
 
-		// Archive skip
-		if w.checkAidArchived(page.Aid) {
+		// Archive skip（-I 不算归档：tracker 为 nil，已归档的稿件仍照常解析）
+		if tracker != nil && w.checkAidArchived(page.Aid) {
 			util.Log("aid: %s 已下载过, 跳过下载...", page.Aid)
+			tracker.OnSkipped(page.Aid)
 			continue
 		}
 
@@ -310,7 +314,7 @@ func (w *Workflow) Run(ctx context.Context) error {
 			}
 			failedPages = append(failedPages, page.Index)
 		}
-		if w.useAidArchive() {
+		if tracker != nil {
 			// The tracker holds the write back until every page of this aid is done.
 			if tracker.OnProcessed(page.Aid, success) {
 				w.saveAidArchived(page.Aid)
@@ -2291,6 +2295,20 @@ type ArchiveTracker struct {
 	failed  map[string]bool
 }
 
+// archiveTrackerForRun 构造本次运行的归档跟踪器（上游 v1.7.10 173e441）：
+//   - 归档按整个稿件计数，必须用全部分P构造，不能用分P筛选后的子集；
+//   - -I 仅解析不下载，既不查也不写归档（已归档的分P仍会照常解析）。
+func (w *Workflow) archiveTrackerForRun(allPages []entity.Page) *ArchiveTracker {
+	if !w.useAidArchive() || w.Cfg.OnlyShowInfo {
+		return nil
+	}
+	aids := make([]string, 0, len(allPages))
+	for _, p := range allPages {
+		aids = append(aids, p.Aid)
+	}
+	return NewArchiveTracker(aids)
+}
+
 // NewArchiveTracker takes the aids of every page about to be processed.
 func NewArchiveTracker(aids []string) *ArchiveTracker {
 	t := &ArchiveTracker{pending: map[string]int{}, failed: map[string]bool{}}
@@ -2310,6 +2328,14 @@ func (t *ArchiveTracker) OnProcessed(aid string, ok bool) bool {
 		t.pending[aid]--
 	}
 	return t.pending[aid] == 0 && !t.failed[aid]
+}
+
+// OnSkipped 记一个「已归档、本次跳过」的分P（上游 173e441 的同一调用点）。
+// 跳过不代表本次要写归档：同一 aid 已在文件里，本次不会再写。
+func (t *ArchiveTracker) OnSkipped(aid string) {
+	if t.pending[aid] > 0 {
+		t.pending[aid]--
+	}
 }
 
 // pageLock guards one page's output for the whole attempt sequence. Acquiring it
