@@ -1220,11 +1220,20 @@ SubtitleItem{lan=3,lanDoc=4,subtitleUrl=5}）。只手解三个字段（手写 v
   `BBDownSubscriptions.directories.json`；已删订阅的目录名槽位永久保留（重算不复用）；映射文件缺失且
   存在隔离副本时硬失败（宁可中止也不再静默重算导致目录漂移）。用户价值：重启/升级后各订阅的
   `--per-sub-dir` 目录保持稳定，不会因重算挪位。
-- **有意偏离：目录名校验复用 `util.SanitizePathSegment`**（上游用 `PathUtil.GetValidFileName`）。
-  跨平台路径决策集中在我们自己的函数一处；上游 `_` 替换与我们的空名契约差异已有登记，不重复引入第二套校验。
+- **目录名派生与校验用 `util.GetValidFileName`（对齐上游 `PathUtil.GetValidFileName`）**：派生与持久化
+  校验同一判据（`GetValidFileName` 幂等）。除路径分隔符/控制字符外，Windows 非法字符 `: * ? " < > |`、
+  保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）、尾随点与尾随空格一律被拦下或替换。**勘误
+  （qa task-48 F2-1）**：本条此前写「复用 `util.SanitizePathSegment`，跨平台决策集中一处」，是错的——
+  `SanitizePathSegment` 有快路径只挡 `/ \`、控制字符与 `.`/`..`，默认的 target-only 名「mid:1」会被原样
+  持久化，Windows 上 `<work-dir>\mid:1` 根本建不出来（`--per-sub-dir` 的缺省形态即坏）。现派生为
+  `mid_1`；已持久化的非法名不做静默重分配，而是走损坏映射（隔离 + 硬失败）。
 - **有意偏离：损坏映射的报错带原因**（上游固定一句），并把映射隔离为 `.corrupt-*` 副本后原文件删除；
-  硬失败文案包含「缺失/隔离副本/恢复」提示。
+  硬失败文案包含「原因/隔离副本/恢复」提示；隔离失败时明确写「隔离失败」并要求手动检查具体文件，
+  不再拼出空的「已隔离为 」。
 - **实现接缝**：`internal/substore/subdir.go` 的 `loadDirectoryMap` / `PlanSubDirs`（返回 `(map, error)`，
   `atomicWrite` 仅在新增条目时落盘）；`internal/cli/commands.go` 的 runSubCheck 传播错误并在调度前中止。
-  用例 internal/substore/subdir_store_test.go、internal/cli/subcheck_isolated_test.go；
-  变异验证（编辑器改回）：撤隔离副本硬失败分支 / 撤映射保留（每轮重算）均红。
+  用例 internal/substore/subdir_test.go（Windows 非法名矩阵）、internal/substore/subdir_store_test.go
+  （持久化派生 + 损坏映射含 Windows 非法名/保留名/尾随点、隔离失败文案）、
+  internal/cli/subcheck_isolated_test.go（`--per-sub-dir` 遇损坏映射中止且不误报空清单）。
+  变异验证（编辑器改回）：派生退回 `SanitizePathSegment`（Windows 矩阵红）/ 持久化校验退回旧口径
+  （3 条 Windows 损坏行红）/ `PlanSubDirs` 吞掉映射错误（CLI 用例红）/ 隔离失败分支拼空路径（文案用例红）。

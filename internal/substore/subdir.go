@@ -26,18 +26,33 @@ func directoriesFile() string {
 	return filepath.Join(StoreRoot, "BBDownSubscriptions.directories.json")
 }
 
-// SubDirName 是单条订阅的目录名（未去重）：--name 显示名优先，缺省 target，
-// 经 util.SanitizePathSegment 净化（同一层目录名：必须挡掉 /  控制字符与 . / ..）。
+// SubDirName 是单条订阅的目录名（未去重）：--name 显示名优先，缺省 target。
+//
+// 派生用 util.GetValidFileName（与上游 PathUtil.GetValidFileName 同一口径）：除了路径分隔符
+// 与控制字符，还要挡掉 Windows 非法字符（: * ? " < > |）、保留设备名（CON/PRN/NUL/COM1…）
+// 与尾随点/空格。此前用 util.SanitizePathSegment 是错的——它有快路径直接放行这些名字，
+// 默认的 target-only 名「mid:1」会被持久化，Windows 上 <work-dir>\mid:1 根本建不出来
+// （qa task-48 F2-1：--per-sub-dir 的默认形态即坏）。
 func SubDirName(sub Subscription) string {
 	name := strings.TrimSpace(sub.Name)
 	if name == "" {
 		name = strings.TrimSpace(sub.Target)
 	}
-	dir := strings.TrimSpace(util.SanitizePathSegment(name))
+	dir := util.GetValidFileName(name, "_", true)
 	if dir == "" {
 		dir = "sub"
 	}
 	return dir
+}
+
+// directoryMapCorruptError 组装损坏映射的用户可见错误。隔离失败（isolated == ""）时
+// 绝不能拼出「已隔离为 」（空路径）——那既不是事实也让用户无从着手；改为明确要求手检。
+func directoryMapCorruptError(reason, isolated string) error {
+	if isolated == "" {
+		return &CorruptError{fmt.Sprintf(
+			"订阅目录映射损坏（%s），且隔离失败；请手动检查并移走 %s 后重试", reason, directoriesFile())}
+	}
+	return &CorruptError{fmt.Sprintf("订阅目录映射损坏（%s），已隔离为 %s，请检查后恢复", reason, isolated)}
 }
 
 // directoryMapCorrupt 把损坏的映射隔离掉并返回 CorruptError（中止整批而不是
@@ -45,15 +60,20 @@ func SubDirName(sub Subscription) string {
 // 原因写进返回值：手改文件的人需要知道是哪条不对，只报「损坏」排查不了。
 func directoryMapCorrupt(reason string) error {
 	corrupt := isolateCorruptFile(directoriesFile())
-	util.LogError("订阅目录映射损坏（%s），已隔离为 %s，中止操作以避免目录错配", reason, corrupt)
-	return &CorruptError{fmt.Sprintf("订阅目录映射损坏（%s），已隔离为 %s，请检查后恢复", reason, corrupt)}
+	if corrupt == "" {
+		util.LogError("订阅目录映射损坏（%s），且隔离失败，中止操作以避免目录错配", reason)
+	} else {
+		util.LogError("订阅目录映射损坏（%s），已隔离为 %s，中止操作以避免目录错配", reason, corrupt)
+	}
+	return directoryMapCorruptError(reason, corrupt)
 }
 
 // loadDirectoryMap 读取并校验持久化映射。
 //
 // 校验口径对齐上游 ResolveDirectoriesAsync：根节点必须是对象、值必须是字符串、
-// 目录名必须是可直接落盘的合法单层名字、大小写不敏感去重。这里用我们自己的
-// SanitizePathSegment 表达「合法」——映射里的名字都是它生成的，手改后对不上就隔离。
+// 目录名必须是可直接落盘的合法单层名字、大小写不敏感去重。这里用 GetValidFileName
+// 的幂等性表达「合法」——映射里的名字都是它生成的；手改成 Windows 非法名（mid:1、CON、x.）
+// 时对不上就按损坏隔离并硬失败，绝不静默重分配。
 func loadDirectoryMap() (map[string]string, error) {
 	data, err := os.ReadFile(directoriesFile())
 	if err != nil {
@@ -92,7 +112,7 @@ func loadDirectoryMap() (map[string]string, error) {
 		if strings.TrimSpace(target) == "" {
 			return nil, directoryMapCorrupt("存在空的订阅目标")
 		}
-		if name == "" || strings.TrimSpace(name) != name || name != util.SanitizePathSegment(name) {
+		if name == "" || strings.TrimSpace(name) != name || name != util.GetValidFileName(name, "_", true) {
 			return nil, directoryMapCorrupt(fmt.Sprintf("目录名 %q 无效", name))
 		}
 		key := strings.ToLower(name)

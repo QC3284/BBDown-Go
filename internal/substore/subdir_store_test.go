@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/QC3284/BBDown-Go/internal/util"
 )
 
 // ---- 持久化目录映射（上游 v1.7.9 ResolveDirectoriesAsync / 25 文档 2d+2g）----
@@ -176,6 +178,9 @@ func TestPlanSubDirsIsolatesCorruptMap(t *testing.T) {
 		{"目录名含路径分隔符", `{"mid:1": "a/b"}`, "无效"},
 		{"目录名是点目录", `{"mid:1": "."}`, "无效"},
 		{"目录名带尾随空格", `{"mid:1": "x "}`, "无效"},
+		{"目录名含 Windows 非法字符", `{"mid:1": "mid:1"}`, "无效"},
+		{"目录名是 Windows 保留设备名", `{"mid:1": "CON"}`, "无效"},
+		{"目录名以点结尾", `{"mid:1": "x."}`, "无效"},
 		{"目录名大小写重复", `{"mid:1": "Up", "mid:2": "up"}`, "仅大小写不同"},
 	}
 	for _, c := range cases {
@@ -230,5 +235,82 @@ func TestPlanSubDirsFailsWhenMapMissingButIsolatedCopyExists(t *testing.T) {
 	}
 	if _, statErr := os.Stat(directoriesFile()); !os.IsNotExist(statErr) {
 		t.Errorf("硬失败时不应新建映射文件（stat err=%v）", statErr)
+	}
+}
+
+// TestPlanSubDirsDerivesWindowsSafeNames 钉住 Windows 非法名不会进入持久化映射
+// （qa task-48 F2-1）：默认名 = target 时旧实现写成「mid:1」，Windows 上根本建不出目录；
+// 改名后写盘的值必须是 util.GetValidFileName 的不动点。
+func TestPlanSubDirsDerivesWindowsSafeNames(t *testing.T) {
+	withTempStoreRoot(t)
+	subs := []Subscription{
+		{Target: "mid:1"},                // 默认名 = target（旧实现落盘 mid:1）
+		{Target: "mid:2", Name: "UP:主号"}, // 显示名里的冒号
+		{Target: "mid:3", Name: "CON"},   // Windows 保留设备名
+		{Target: "mid:4", Name: "trailing."},
+	}
+	plan := mustPlanSubDirs(t, subs)
+	want := map[string]string{
+		"mid:1": "mid_1",
+		"mid:2": "UP_主号",
+		"mid:3": "_CON",
+		"mid:4": "trailing",
+	}
+	for target, name := range want {
+		if plan[target] != name {
+			t.Errorf("PlanSubDirs[%s] = %q, want %q（完整：%v）", target, plan[target], name, plan)
+		}
+	}
+
+	var persisted map[string]string
+	data := readDirectoryMapBytes(t)
+	if err := json.Unmarshal(data, &persisted); err != nil {
+		t.Fatalf("映射文件不是合法 JSON: %v（内容 %q）", err, data)
+	}
+	for target, name := range want {
+		if persisted[target] != name {
+			t.Errorf("持久化[%s] = %q, want %q（Windows 建不出这个名字）", target, persisted[target], name)
+		}
+		if again := util.GetValidFileName(name, "_", true); again != name {
+			t.Errorf("持久化目录名必须是 GetValidFileName 的不动点：%q 再净化变为 %q", name, again)
+		}
+		if strings.ContainsAny(name, `<>:"/\\|?*`) {
+			t.Errorf("持久化目录名不能含 Windows 非法字符：%q", name)
+		}
+	}
+	// 反向钉住：映射文件里不能出现旧形态的 target 原名（含冒号）。
+	if strings.Contains(string(data), `"mid:1": "mid:1"`) {
+		t.Errorf("映射文件仍写入 Windows 非法目录名：%q", data)
+	}
+}
+
+// TestDirectoryMapCorruptErrorMessageWhenIsolationFails 钉住隔离失败时的文案
+// （qa task-48 F3）：不能在「已隔离为 」后面拼空路径——既不是事实，
+// 也让用户不知道去动哪个文件；隔离成功时路径必须原样出现。
+func TestDirectoryMapCorruptErrorMessageWhenIsolationFails(t *testing.T) {
+	withTempStoreRoot(t)
+
+	err := directoryMapCorruptError("手改坏了", "")
+	if err == nil {
+		t.Fatal("损坏映射必须返回错误")
+	}
+	var corrupt *CorruptError
+	if !errors.As(err, &corrupt) {
+		t.Fatalf("错误类型应为 *CorruptError，实际 %T: %v", err, err)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "已隔离为 ") {
+		t.Errorf("隔离失败时不能声称已隔离（空路径）：%q", msg)
+	}
+	if !strings.Contains(msg, "隔离失败") {
+		t.Errorf("隔离失败时文案必须说明隔离失败：%q", msg)
+	}
+	if !strings.Contains(msg, directoriesFile()) {
+		t.Errorf("隔离失败时应告诉用户具体文件 %q，实际 %q", directoriesFile(), msg)
+	}
+
+	isolated := directoriesFile() + ".corrupt-20260101120000.000-1"
+	if okMsg := directoryMapCorruptError("手改坏了", isolated).Error(); !strings.Contains(okMsg, "已隔离为 "+isolated) {
+		t.Errorf("隔离成功时文案应包含已隔离路径，实际 %q", okMsg)
 	}
 }
