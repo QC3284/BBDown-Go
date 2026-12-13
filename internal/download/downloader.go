@@ -512,6 +512,7 @@ func verifyExistingTarget(ctx context.Context, url, destPath string, probedSize 
 //   - 多线程分片（3.2.0 D-8 命名 00000_<stem>.vclip/.aclip）与轨道续传清单；
 //   - 旧命名 dest.NNN.vclip（3.1.x 及更早，仅匹配「数字+vclip」形态）；
 //   - dest.dec（DRM 解密的唯一临时件）；
+//   - dest.merging（多线程合并临时件，硬杀/断电时来不及 rename）；
 //   - dest.segs（live 分段根目录）——**仅当它是空目录**。
 //
 // 不删：
@@ -530,6 +531,7 @@ func cleanupResidue(destPath string) {
 	removeIfExists(destPath + ".tmp")
 	removeIfExists(destPath + ".tmp.meta")
 	removeIfExists(destPath + ".dec")
+	removeIfExists(destPath + ".merging")
 
 	// 多线程分片与轨道清单（3.2.0 命名）：视频与音频 stem 相同，按扩展名精确匹配各自分片。
 	removeTrackClips(destPath)
@@ -1276,6 +1278,10 @@ func (g *shardGroup) err() error {
 // 首分片名下并在下载前写入；存在任意旧分片时先用清单校验资源身份与分片布局（segmentSize），
 // 不符就一次性清空重下；已完整分片跳过并计入进度，部分分片从已落盘长度之后续传；每个分片
 // 请求带 If-Range，服务器回 200 表示对象已换——整轨清空后按可重试错返回。
+//
+// 3.2.0 D（上游 v1.7.12 Q8）：分片 206 的 Content-Range 尾段声明了与 HEAD 探测不同的权威总长时，
+// 按权威总长重新规划一次（第二次仍不一致则报错）；合并先写 dest.merging、按权威总长核对长度、
+// 再 rename 原子替换成品，失败删 .merging 并保留分片；成功后只清本次分片列表（不扫目录）。
 func multiThreadDownload(ctx context.Context, url, destPath string, pr probeResult, cfg DownloadConfig) error {
 	size := pr.size
 	dir := filepath.Dir(destPath)
@@ -1283,7 +1289,189 @@ func multiThreadDownload(ctx context.Context, url, destPath string, pr probeResu
 		return err
 	}
 
-	segSize := planSegmentBytes(size, cfg)
+	identity := stableResourceIdentity(url)
+	// 尺寸错位重切分（上游 v1.7.12 Q8 / 设计 D-4）：某个分片的 206 Content-Range 尾段声明了与
+	// HEAD 探测不同的权威总长时，说明探测值不可信（CDN 缓存/占位长度）。按权威总长重新规划布局
+	// 只允许一次——第二次仍不一致说明服务器前后矛盾，继续重切分只会无限重下，必须报错。
+	var clipPaths []string
+	for sizeAttempt := 0; ; sizeAttempt++ {
+		segSize := planSegmentBytes(size, cfg)
+		clips := planClips(size, segSize)
+		clipPaths = make([]string, len(clips))
+		for i, c := range clips {
+			clipPaths[i] = clipPath(destPath, c.idx)
+		}
+
+		// 轨道级续传清单（上游 v1.7.12 Q6）：挂在首分片名下，记录整条轨道的身份、总长、分片布局
+		// （segmentSize）与校验器。分片由同一 URL 切出，身份不符（1080P→720P / AVC→HEVC）时若只按
+		// 「分片长度够」复用，长度相同的前缀会被拼进新资源；调整 --thread-segment-size 后旧分片的
+		// 偏移语义也会整体错位——所以 segmentSize 必须参与比对。
+		segSizeBytes := clips[0].to - clips[0].from + 1
+		manifestPath := trackManifestPath(destPath)
+		ifRange := selectIfRange(pr.etag, pr.lastModified)
+
+		// 中断可能只留下后续分片（首分片还没开始），所以「任一存在」就要校验；缺清单/损坏/身份或
+		// 布局不符都按不可信处理，一次性清空全部分片，避免把旧资源的前缀拼进新资源。
+		anyExisting := false
+		for _, p := range clipPaths {
+			if _, err := os.Stat(p); err == nil {
+				anyExisting = true
+				break
+			}
+		}
+		if anyExisting {
+			if m, ok := readTrackManifest(manifestPath); !ok ||
+				!trackManifestMatches(m, identity, size, segSizeBytes, pr.etag, pr.lastModified) {
+				util.LogDebug("多线程: 轨道分片资源身份不可信，删除全部分片后完整重下")
+				removeTrackClips(destPath)
+			}
+		}
+		// 下载第一片之前写清单：真正被中断时清单已落盘，下次才能确认已有分片的身份与布局。
+		writeTrackManifest(manifestPath, resumeManifest{
+			Identity:     identity,
+			URL:          url,
+			Size:         size,
+			ETag:         pr.etag,
+			LastModified: pr.lastModified,
+			SegmentSize:  segSizeBytes,
+		})
+
+		// 逐字节进度观察者（serve 的 SSE 数据源）随 ctx 进来，与单线程路径同一契约；
+		// 身份绑定在 destPath 上：分片聚合帧与单线程帧在服务端是同一个「文件」（同一条身份）。
+		observer := progressObserverFor(ctx, destPath)
+
+		// 进度按「分片累计字节」实时聚合（上游 ProgressAggregator），只按分片完成累加会让
+		// 进度条以分片数为台阶跳变。
+		aggregate := newProgressAggregator(len(clips))
+		var totalBytes atomic.Int64
+		pacer := newProgressPacer()
+		reportProgress := func(idx int) func(int64) {
+			return func(cumulative int64) {
+				totalBytes.Store(aggregate.Report(idx, cumulative))
+				// 数据到达即打点（合并式、不阻塞）：进度帧不再等 125ms 定时器（见 pacer.go）。
+				pacer.Signal()
+			}
+		}
+
+		progressDone := make(chan struct{})
+		progressStopped := make(chan struct{})
+		// 分P游标由编排层经 DownloadConfig 传入；聚合路径与单线程路径同一口径。
+		go renderProgressBar(&totalBytes, size, cfg.ProgressCursor, pacer, progressDone, progressStopped, observer)
+
+		sem := make(chan struct{}, maxConcurrentClips())
+		var wg sync.WaitGroup
+		var notSupported atomic.Bool
+		// 尺寸错位的分片不参与「首个错误」判定：它由外层按权威总长重切分一次（上游 Q8 mismatchTotal）。
+		var mismatchTotal atomic.Int64
+
+		// t89（t82 评估 ②）：任一在途分片失败就取消其余分片——否则它们会把整段白白下完
+		// （用户侧感受是「明明已经报错了还在跑」，同时白耗流量与时间）。取消的是派生 runCtx，
+		// 调用方传入的 ctx 不受影响，用户取消语义照旧透传。
+		group, runCtx := newShardGroup(ctx)
+
+		recordErr := func(err error) {
+			group.record(err)
+		}
+
+		for _, clip := range clips {
+			if notSupported.Load() {
+				break
+			}
+			wg.Add(1)
+			go func(c clipRange) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-runCtx.Done():
+					recordErr(runCtx.Err())
+					return
+				}
+
+				n, err := downloadRange(runCtx, url, destPath, c, size, cfg, reportProgress(c.idx), ifRange)
+				if err == ErrRangeNotSupported {
+					notSupported.Store(true)
+					recordErr(err)
+					return
+				}
+				if err != nil {
+					var mismatch *remoteSizeMismatchError
+					if errors.As(err, &mismatch) {
+						// CompareAndSwap 保留首个权威总长（上游 Interlocked.CompareExchange 同语义）。
+						mismatchTotal.CompareAndSwap(0, mismatch.actual)
+						return
+					}
+					recordErr(err)
+					return
+				}
+				// 分片完成后再补一次 Add 是终端进度条的既有行为（帧在两次上报之间也不会低于
+				// 已完成分片）；JSON 事件与观察者按聚合总量出数，不做这一步，否则会发出
+				// downloaded > total（percent 只能靠截断才不越界）——那是给程序读的数据
+				// （SSE 事件同属这一类），不能自相矛盾。
+				if !progressJSONEnabled.Load() && observer == nil {
+					totalBytes.Add(n)
+				}
+			}(clip)
+		}
+		wg.Wait()
+		close(progressDone)
+		// 等进度行擦干净再往下打日志：不等的话日志会和最后一帧挤在同一行。
+		<-progressStopped
+		group.cancel()
+
+		firstErr := group.err()
+		if notSupported.Load() {
+			// 回退单线程：分片不再有消费者，清掉分片与清单，避免下次误用旧布局。
+			removeTrackClips(destPath)
+			return ErrRangeNotSupported
+		}
+		if errors.Is(firstErr, errRemoteResourceChanged) {
+			// 200 + If-Range：远端对象已换，其它分片可能属于旧版本，整轨清空后交给页面级重试。
+			removeTrackClips(destPath)
+			return firstErr
+		}
+		if authoritative := mismatchTotal.Load(); authoritative > 0 {
+			if sizeAttempt > 0 {
+				// 第二次仍不一致：服务器自己前后矛盾，不能无限重切分（上游 Q8：sizeAttempt>0 直接抛）。
+				return &remoteSizeMismatchError{expected: size, actual: authoritative}
+			}
+			if firstErr != nil && !isSizeArtifactFailure(firstErr) {
+				// 伴随的确定性失败（412/403/取消等）不是尺寸错位的次生失败，原样抛出，不能借机重下整轨。
+				return firstErr
+			}
+			size = authoritative
+			removeTrackClips(destPath)
+			util.LogDebug("Content-Range 总长与探测大小不符，已按权威总长(%d)重新切分下载", size)
+			continue
+		}
+		if firstErr != nil {
+			// 其它失败（网络/5xx/用户取消）保留已完成与部分分片及清单：下次运行逐片续传（上游同语义）。
+			return firstErr
+		}
+
+		// 合并前再核对每个分片的字节数：分片请求的 Content-Length 恰好比实际体短时，
+		// http 客户端可能以 EOF 静默收尾，长度校验是最后一道防线。
+		shortClip := false
+		for _, c := range clips {
+			info, statErr := os.Stat(clipPath(destPath, c.idx))
+			if statErr != nil || info.Size() != c.to-c.from+1 {
+				shortClip = true
+				break
+			}
+		}
+		if shortClip {
+			for _, p := range clipPaths {
+				_ = os.Remove(p)
+			}
+			return fmt.Errorf("分片大小校验失败")
+		}
+
+		return finalizeMultiThread(ctx, destPath, clipPaths, size)
+	}
+}
+
+// planClips 按分片大小把 [0,size) 切成闭区间列表（与上游 GetAllClips 同一刀法）。
+func planClips(size, segSize int64) []clipRange {
 	var clips []clipRange
 	var offset int64
 	idx := 0
@@ -1296,161 +1484,66 @@ func multiThreadDownload(ctx context.Context, url, destPath string, pr probeResu
 		offset = end + 1
 		idx++
 	}
+	return clips
+}
 
-	// 轨道级续传清单（上游 v1.7.12 Q6）：挂在首分片名下，记录整条轨道的身份、总长、分片布局
-	// （segmentSize）与校验器。分片由同一 URL 切出，身份不符（1080P→720P / AVC→HEVC）时若只按
-	// 「分片长度够」复用，长度相同的前缀会被拼进新资源；调整 --thread-segment-size 后旧分片的
-	// 偏移语义也会整体错位——所以 segmentSize 必须参与比对。
-	expectedClips := make([]string, len(clips))
-	for i, c := range clips {
-		expectedClips[i] = clipPath(destPath, c.idx)
-	}
-	segSizeBytes := clips[0].to - clips[0].from + 1
-	manifestPath := expectedClips[0] + ".manifest.json"
-	identity := stableResourceIdentity(url)
-	ifRange := selectIfRange(pr.etag, pr.lastModified)
-
-	// 中断可能只留下后续分片（首分片还没开始），所以「任一存在」就要校验；缺清单/损坏/身份或
-	// 布局不符都按不可信处理，一次性清空全部分片，避免把旧资源的前缀拼进新资源。
-	anyExisting := false
-	for _, p := range expectedClips {
-		if _, err := os.Stat(p); err == nil {
-			anyExisting = true
-			break
-		}
-	}
-	if anyExisting {
-		if m, ok := readTrackManifest(manifestPath); !ok ||
-			!trackManifestMatches(m, identity, size, segSizeBytes, pr.etag, pr.lastModified) {
-			util.LogDebug("多线程: 轨道分片资源身份不可信，删除全部分片后完整重下")
-			removeTrackClips(destPath)
-		}
-	}
-	// 下载第一片之前写清单：真正被中断时清单已落盘，下次才能确认已有分片的身份与布局。
-	writeTrackManifest(manifestPath, resumeManifest{
-		Identity:     identity,
-		URL:          url,
-		Size:         size,
-		ETag:         pr.etag,
-		LastModified: pr.lastModified,
-		SegmentSize:  segSizeBytes,
-	})
-
-	// 逐字节进度观察者（serve 的 SSE 数据源）随 ctx 进来，与单线程路径同一契约；
-	// 身份绑定在 destPath 上：分片聚合帧与单线程帧在服务端是同一个「文件」（同一条身份）。
-	observer := progressObserverFor(ctx, destPath)
-
-	// 进度按「分片累计字节」实时聚合（上游 ProgressAggregator），只按分片完成累加会让
-	// 进度条以分片数为台阶跳变。
-	aggregate := newProgressAggregator(len(clips))
-	var totalBytes atomic.Int64
-	pacer := newProgressPacer()
-	reportProgress := func(idx int) func(int64) {
-		return func(cumulative int64) {
-			totalBytes.Store(aggregate.Report(idx, cumulative))
-			// 数据到达即打点（合并式、不阻塞）：进度帧不再等 125ms 定时器（见 pacer.go）。
-			pacer.Signal()
-		}
-	}
-
-	progressDone := make(chan struct{})
-	progressStopped := make(chan struct{})
-	// 分P游标由编排层经 DownloadConfig 传入；聚合路径与单线程路径同一口径。
-	go renderProgressBar(&totalBytes, size, cfg.ProgressCursor, pacer, progressDone, progressStopped, observer)
-
-	sem := make(chan struct{}, maxConcurrentClips())
-	var wg sync.WaitGroup
-	var notSupported atomic.Bool
-
-	// t89（t82 评估 ②）：任一在途分片失败就取消其余分片——否则它们会把整段白白下完
-	// （用户侧感受是「明明已经报错了还在跑」，同时白耗流量与时间）。取消的是派生 runCtx，
-	// 调用方传入的 ctx 不受影响，用户取消语义照旧透传。
-	group, runCtx := newShardGroup(ctx)
-	defer group.cancel()
-
-	recordErr := func(err error) {
-		group.record(err)
-	}
-
-	for _, clip := range clips {
-		if notSupported.Load() {
-			break
-		}
-		wg.Add(1)
-		go func(c clipRange) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-runCtx.Done():
-				recordErr(runCtx.Err())
-				return
-			}
-
-			n, err := downloadRange(runCtx, url, destPath, c, size, cfg, reportProgress(c.idx), ifRange)
-			if err == ErrRangeNotSupported {
-				notSupported.Store(true)
-				recordErr(err)
-				return
-			}
-			if err != nil {
-				recordErr(err)
-				return
-			}
-			// 分片完成后再补一次 Add 是终端进度条的既有行为（帧在两次上报之间也不会低于
-			// 已完成分片）；JSON 事件与观察者按聚合总量出数，不做这一步，否则会发出
-			// downloaded > total（percent 只能靠截断才不越界）——那是给程序读的数据
-			// （SSE 事件同属这一类），不能自相矛盾。
-			if !progressJSONEnabled.Load() && observer == nil {
-				totalBytes.Add(n)
-			}
-		}(clip)
-	}
-	wg.Wait()
-	close(progressDone)
-	// 等进度行擦干净再往下打日志：不等的话日志会和最后一帧挤在同一行。
-	<-progressStopped
-
-	if firstErr := group.err(); notSupported.Load() || firstErr != nil {
-		if notSupported.Load() {
-			// 回退单线程：分片不再有消费者，清掉分片与清单，避免下次误用旧布局。
-			removeTrackClips(destPath)
-			return ErrRangeNotSupported
-		}
-		if errors.Is(firstErr, errRemoteResourceChanged) {
-			// 200 + If-Range：远端对象已换，其它分片可能属于旧版本，整轨清空后交给页面级重试。
-			removeTrackClips(destPath)
-			return firstErr
-		}
-		// 其它失败（网络/5xx/用户取消）保留已完成与部分分片及清单：下次运行逐片续传（上游同语义）。
-		return firstErr
-	}
-
-	// Verify every clip has the expected byte count before merging.
-	for _, c := range clips {
-		info, err := os.Stat(clipPath(destPath, c.idx))
-		if err != nil || info.Size() != c.to-c.from+1 {
-			for _, cc := range clips {
-				os.Remove(clipPath(destPath, cc.idx))
-			}
-			return fmt.Errorf("分片大小校验失败")
-		}
-	}
-
-	// Merge clip files
+// finalizeMultiThread 原子地合并分片（上游 v1.7.12 Q8 / 设计 D-5）：
+//
+// 先合并到 destPath+".merging"，按权威总长核对合并产物长度，再用 rename 原子替换产物；
+// 失败时删除 .merging 并保留分片（下次可续传），绝不会把半成品暴露成产物。成功后只清理
+// 本次传入的分片列表与轨道清单——不扫描目录，避免误删其它任务/页/轨的残留。
+//
+// 变异验证：去掉长度核对，短分片会被直接 rename 成产物；把清理改成扫描目录，会误删
+// 同目录下无关任务的 00000_<其它 stem>.vclip。
+func finalizeMultiThread(ctx context.Context, destPath string, clipPaths []string, expectedSize int64) error {
+	merging := destPath + ".merging"
 	util.Log("合并分片...")
-	var clipFiles []string
-	for _, c := range clips {
-		clipFiles = append(clipFiles, clipPath(destPath, c.idx))
+	if err := util.CombineMultipleFilesIntoSingleFile(ctx, clipPaths, merging); err != nil {
+		_ = os.Remove(merging)
+		return err
 	}
-	if err := util.CombineMultipleFilesIntoSingleFile(ctx, clipFiles, destPath); err != nil {
+	mergedLength := int64(0)
+	if info, err := os.Stat(merging); err == nil {
+		mergedLength = info.Size()
+	}
+	if expectedSize > 0 && mergedLength != expectedSize {
+		_ = os.Remove(merging)
+		return fmt.Errorf("分片合并产物长度 (%d 字节) 与服务器声明总长 (%d 字节) 不符，已触发重试", mergedLength, expectedSize)
+	}
+	if err := os.Rename(merging, destPath); err != nil {
+		_ = os.Remove(merging)
 		return err
 	}
 	util.Log("清理分片...")
-	for _, f := range clipFiles {
-		os.Remove(f)
+	for _, p := range clipPaths {
+		_ = os.Remove(p)
 	}
+	_ = os.Remove(trackManifestPath(destPath))
 	return nil
+}
+
+// isSizeArtifactFailure 判断整条轨道的首个错误是否属于「尺寸错位引发的次生失败」。
+//
+// 探测总长偏小/偏大时，越界分片会收到 416、连接被重置或 5xx——这些失败本身说明不了资源
+// 身份，允许按 Content-Range 权威总长重切分一次；取消、Range 不支持、412/403 等确定性错误
+// 则必须原样抛出，不能借「尺寸错位」之名重下整条轨道（上游 Q8 IsSizeArtifactFailure 的 Go 口径）。
+func isSizeArtifactFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrRangeNotSupported) || errors.Is(err, errRemoteResourceChanged) {
+		return false
+	}
+	var se *httpStatusError
+	if errors.As(err, &se) {
+		return se.code == http.StatusRequestedRangeNotSatisfiable || se.code >= 500
+	}
+	switch classifyTrackError(err) {
+	case retryClassNetwork, retryClassServer:
+		return true
+	}
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
 }
 
 // countingWriter 把已写入的累计字节数回报给进度聚合。
@@ -1616,7 +1709,7 @@ func downloadRange(ctx context.Context, url, destPath string, clip clipRange, ex
 				// 资源的前缀——旧行为会把它当成功合并出去（每个分片的字节数都"对"）。
 				if total := rangeTotal(contentRange); total > 0 && expectedTotal > 0 && total != expectedTotal {
 					_ = os.Truncate(tmpPath, 0)
-					return 0, fmt.Errorf("分片总长与探测不一致：服务器声明 %d 字节，规划时探测到 %d 字节", total, expectedTotal)
+					return 0, &remoteSizeMismatchError{expected: expectedTotal, actual: total}
 				}
 			case resp.StatusCode >= 200 && resp.StatusCode < 300:
 				if ifRange != "" {
@@ -1652,7 +1745,9 @@ func downloadRange(ctx context.Context, url, destPath string, clip clipRange, ex
 		if err == nil {
 			return n, nil
 		}
-		if err == ErrRangeNotSupported || errors.Is(err, errRemoteResourceChanged) || ctx.Err() != nil {
+		var sizeMismatch *remoteSizeMismatchError
+		if err == ErrRangeNotSupported || errors.As(err, &sizeMismatch) ||
+			errors.Is(err, errRemoteResourceChanged) || ctx.Err() != nil {
 			return 0, err
 		}
 		lastErr = err

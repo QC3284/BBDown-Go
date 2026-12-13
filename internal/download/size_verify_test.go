@@ -209,40 +209,56 @@ func TestSingleThreadFailsWhenTotalKeepsChanging(t *testing.T) {
 	}
 }
 
-// TestMultiThreadRejectsClipWithConflictingTotal：HEAD 声明 4MB，每个分片的 206 却声明 8MB
-// ——拼出来的只是另一份资源的 4MB 前缀，而每个分片的字节数都"对"，旧行为会当成功合并出去。
+// TestMultiThreadFailsWhenAuthoritativeTotalKeepsChanging：分片 206 的 Content-Range 尾段两次
+// 声明的权威总长互不相同（先 8MB 再 12MB）——按权威总长重切分只允许一次；第二次仍不一致时
+// 必须报错退出，不能无限重下或把另一份资源的前缀拼成产物。
 //
-// 变异验证：去掉 downloadRange 里的 rangeTotal 校验，本用例变红（合并成功、产物落盘）。
-func TestMultiThreadRejectsClipWithConflictingTotal(t *testing.T) {
-	const total = int64(4) << 20
+// 契约变更（3.2.0 D）：旧实现把「分片总长与探测不一致」直接当致命错（错误文本
+// 「分片总长与探测不一致」）；现在先按权威总长重切分一次，第二次仍不一致由整轨层报
+// 「两次声明的长度不一致」（与单线程 B 的修正语义对齐，upstream v1.7.12 Q8）。
+//
+// 变异验证：去掉 multiThreadDownload 的尺寸重切分（把 remoteSizeMismatchError 当致命错）→
+// 本用例在「首次 4 片就失败、仅 4 次请求」与「错误文本」两条断言上都会变红。
+func TestMultiThreadFailsWhenAuthoritativeTotalKeepsChanging(t *testing.T) {
+	const claimed = int64(4) << 20
+	var gets int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
 			w.Header().Set("Accept-Ranges", "bytes")
-			w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+			w.Header().Set("Content-Length", strconv.FormatInt(claimed, 10))
 			w.WriteHeader(http.StatusOK)
 			return
 		}
+		n := atomic.AddInt32(&gets, 1)
 		parts := strings.SplitN(strings.TrimPrefix(r.Header.Get("Range"), "bytes="), "-", 2)
 		from, _ := strconv.ParseInt(parts[0], 10, 64)
 		to, _ := strconv.ParseInt(parts[1], 10, 64)
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", from, to, total*2))
+		authoritative := int64(8) << 20
+		if n > 4 {
+			// 第一次重切分（按 8MB 切成 8 片）之后，服务端仍把权威总长继续往上改。
+			authoritative = int64(12) << 20
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", from, to, authoritative))
 		w.WriteHeader(http.StatusPartialContent)
 		_, _ = w.Write(make([]byte, to-from+1))
 	}))
 	defer srv.Close()
 
 	dest := filepath.Join(t.TempDir(), "out.bin")
-	cfg := DownloadConfig{Client: newTestClient(), MultiThread: true, SegmentSizeMB: 1, RetryCount: 1, RetryDelayMs: 1}
+	cfg := DownloadConfig{Client: newTestClient(), MultiThread: true, SegmentSizeMB: 1, RetryCount: 3, RetryDelayMs: 1}
 	err := DownloadFile(context.Background(), srv.URL+"/v.mp4", dest, cfg)
 	if err == nil {
-		t.Fatal("分片声明的总长与探测不一致时必须报错，不能把另一份资源的前缀合并成产物")
+		t.Fatal("权威总长反复变化时必须报错，不能继续修正或把内容当成完整产物交付")
 	}
-	if !strings.Contains(err.Error(), "分片总长与探测不一致") {
-		t.Errorf("错误信息应指出分片总长与探测不一致，实际 %q", err.Error())
+	if !strings.Contains(err.Error(), "两次声明的长度不一致") {
+		t.Errorf("错误信息应指出两次声明不一致，实际 %q", err.Error())
+	}
+	if got := atomic.LoadInt32(&gets); got != 12 {
+		t.Errorf("重切分只允许一次：期望 4+8=12 次分片请求，实际 %d 次", got)
 	}
 	if _, statErr := os.Stat(dest); statErr == nil {
-		t.Error("总长矛盾的分片不得合并落成产物")
+		t.Error("总长反复变化的下载不得落成最终产物")
 	}
 }
 

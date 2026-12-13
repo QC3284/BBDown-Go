@@ -189,6 +189,7 @@ func TestCleanupResidueMatrix(t *testing.T) {
 	mustWrite(dest+".000.vclip", "clip0")
 	mustWrite(dest+".001.vclip", "clip1")
 	mustWrite(dest+".dec", "decrypted")
+	mustWrite(dest+".merging", "merging")
 	// 3.2.0 命名分片与轨道清单（视频/音频 stem 相同，必须按各自扩展名匹配）。
 	mustWrite(clipPath(dest, 0), "newclip0")
 	mustWrite(clipPath(dest, 1), "newclip1")
@@ -208,7 +209,7 @@ func TestCleanupResidueMatrix(t *testing.T) {
 
 	cleanupResidue(dest)
 
-	for _, gone := range []string{dest + ".tmp", dest + ".tmp.meta", dest + ".000.vclip", dest + ".001.vclip", dest + ".dec",
+	for _, gone := range []string{dest + ".tmp", dest + ".tmp.meta", dest + ".000.vclip", dest + ".001.vclip", dest + ".dec", dest + ".merging",
 		clipPath(dest, 0), clipPath(dest, 1), trackManifestPath(dest)} {
 		if _, err := os.Stat(gone); !os.IsNotExist(err) {
 			t.Errorf("应当清理残留：%s（err=%v）", filepath.Base(gone), err)
