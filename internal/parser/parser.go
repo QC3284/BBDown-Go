@@ -573,8 +573,15 @@ func (p *Parser) getPlayJSON(ctx context.Context, encoding, aidOri, aid, cid, ep
 		if bangumi {
 			parts = append(parts, "ep_id="+epid, "expire=0")
 		}
+		parts = append(parts, "fnval=4048", "fnver=0", "fourk=1")
+		if !bangumi {
+			// BBDownT v2.2.3 ee72765：非番剧 TV 请求补 is_proj=1，否则竖屏视频被服务端
+			// 压到最高 480P；番剧 playurltv 不需要（参数保持原样）。位置与上游一致：
+			// fourk 之后、mid 之前。
+			parts = append(parts, "is_proj=1")
+		}
 		parts = append(parts,
-			"fnval=4048", "fnver=0", "fourk=1", "mid=0", "mobi_app=android_tv_yst",
+			"mid=0", "mobi_app=android_tv_yst",
 			"object_id="+aid, "platform=android", "playurl_type=1", "qn="+qn, "ts="+timeStamp(),
 		)
 		params := strings.Join(parts, "&")
