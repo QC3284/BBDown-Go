@@ -150,8 +150,21 @@ func getSubAPI3(ctx context.Context, client *HTTPClient, aid, cid string) []enti
 	return subs
 }
 
+// 国际站字幕接口端点（web / app 两条回退）。变量而非常量：离线用例注入假服务器，
+// 与 subtitleWebEndpoint 的接缝做法一致；生产路径就是这两个地址。
+var (
+	intlSubtitleWebEndpoint = "https://api.biliintl.com/intl/gateway/web/v2/subtitle"
+	intlSubtitleAppEndpoint = "https://api.bilibili.tv/intl/gateway/v2/ogv/view/app/season"
+)
+
 func getIntlSubAPI1(ctx context.Context, client *HTTPClient, aid, cid, epid string) []entity.Subtitle {
-	resp, err := client.GetWebSource(ctx, fmt.Sprintf("https://api.biliintl.com/intl/gateway/web/v2/subtitle?episode_id=%s", epid))
+	epid = strings.TrimSpace(epid)
+	if epid == "" {
+		// BBDownT 2be6d32：INTL 没有 episode_id 时直接跳过。非番剧的国际站条目本来就没有 ep，
+		// 空参请求只会白跑一次网络；API1 失败后回退 API2 也一样缺 ep，更不该发。
+		return nil
+	}
+	resp, err := client.GetWebSource(ctx, fmt.Sprintf("%s?episode_id=%s", intlSubtitleWebEndpoint, epid))
 	if err != nil {
 		return nil
 	}
@@ -163,7 +176,13 @@ func getIntlSubAPI1(ctx context.Context, client *HTTPClient, aid, cid, epid stri
 			} `json:"subtitles"`
 		} `json:"data"`
 	}
-	if json.Unmarshal([]byte(resp), &r) != nil {
+	if err := json.Unmarshal([]byte(resp), &r); err != nil {
+		// BBDownT 2be6d32 把「响应不是合法 JSON / data 字段类型不符」从静默失败改成可诊断：
+		// 我们本来就不会 panic，但静默返回 nil 会让字幕侧车缺失无从排查，留一条 debug 行。
+		// 边界（qa task-28 F3-1）：data 缺失或为 null 时 Unmarshal 不报错（结构体零值），
+		// 视为「没有字幕」静默返回 nil（0 行）；只有 JSON 非法或 data 类型不符（如 [] / "invalid"）
+		// 才走到这里记 1 行——不要把注释写成「任何解析失败都会记日志」。
+		LogDebug("国际站字幕接口响应无法解析（已跳过）: %v", err)
 		return nil
 	}
 	var subs []entity.Subtitle
@@ -185,7 +204,11 @@ func getIntlSubAPI1(ctx context.Context, client *HTTPClient, aid, cid, epid stri
 }
 
 func getIntlSubAPI2(ctx context.Context, client *HTTPClient, aid, cid, epid string, index int) []entity.Subtitle {
-	resp, err := client.GetWebSource(ctx, fmt.Sprintf("https://api.bilibili.tv/intl/gateway/v2/ogv/view/app/season?ep_id=%s&platform=android&s_locale=zh_SG", epid))
+	epid = strings.TrimSpace(epid)
+	if epid == "" {
+		return nil
+	}
+	resp, err := client.GetWebSource(ctx, fmt.Sprintf("%s?ep_id=%s&platform=android&s_locale=zh_SG", intlSubtitleAppEndpoint, epid))
 	if err != nil {
 		return nil
 	}
@@ -203,7 +226,13 @@ func getIntlSubAPI2(ctx context.Context, client *HTTPClient, aid, cid, epid stri
 			} `json:"modules"`
 		} `json:"result"`
 	}
-	if json.Unmarshal([]byte(resp), &r) != nil || len(r.Result.Modules) == 0 || len(r.Result.Modules[0].Data.Episodes) == 0 {
+	if err := json.Unmarshal([]byte(resp), &r); err != nil {
+		// 与 API1 同一边界：result 缺失/为 null 时 Unmarshal 成功、静默返回 nil；
+		// 只有 JSON 非法或 result 类型不符才记这 1 行（qa task-28 F3-1）。
+		LogDebug("国际站字幕接口响应无法解析（已跳过）: %v", err)
+		return nil
+	}
+	if len(r.Result.Modules) == 0 || len(r.Result.Modules[0].Data.Episodes) == 0 {
 		return nil
 	}
 	eps := r.Result.Modules[0].Data.Episodes
