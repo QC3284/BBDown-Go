@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -80,7 +79,10 @@ func TestShardGroupKeepsUserCancelSemantics(t *testing.T) {
 }
 
 // TestMultiThreadFailureKeepsOriginalError 是行为级：一个分片立刻 500、其余分片挂在服务端 →
-// 整体必须失败，且错误是**原始失败**（不能退化成 context.Canceled），失败后不留分片。
+// 整体必须失败，且错误是**原始失败**（不能退化成 context.Canceled）。
+//
+// 3.2.0 C 起失败**保留**分片与轨道清单（逐片续传的素材，上游同样保留）；因此不再断言
+// 「失败后不留分片」，改为断言下载前写入的轨道清单仍在（下次可据此确认身份续传）且没有产物。
 //
 // 说明：这里不去断言「服务端观察到取消」——那依赖 handler 侧 ctx 传播，本机实测不稳定；
 // 取消本身由上面两条 shardGroup 用例确定性钉住。
@@ -101,6 +103,8 @@ func TestMultiThreadFailureKeepsOriginalError(t *testing.T) {
 		case <-r.Context().Done():
 		case <-time.After(cancelFallback): // 兜底：不让用例挂死
 		}
+		// 分片失败必须是错误状态：隐式 200 会被判「服务器不支持 Range」而整轨回退单线程。
+		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
 
@@ -113,11 +117,12 @@ func TestMultiThreadFailureKeepsOriginalError(t *testing.T) {
 	if errors.Is(err, context.Canceled) {
 		t.Errorf("必须保留原始失败原因，不能退化成 context.Canceled：%v", err)
 	}
-	entries, _ := os.ReadDir(filepath.Dir(dest))
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".vclip") {
-			t.Errorf("失败后不该留下分片：%s", e.Name())
-		}
+	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
+		t.Errorf("失败时不该落成最终产物：%v", statErr)
+	}
+	// 轨道清单在下载第一片之前写入：失败后仍在，下次才能确认已有分片的身份与布局。
+	if _, statErr := os.Stat(trackManifestPath(dest)); statErr != nil {
+		t.Errorf("失败后应保留轨道续传清单（逐片续传凭证）：%v", statErr)
 	}
 }
 
@@ -184,10 +189,17 @@ func TestCleanupResidueMatrix(t *testing.T) {
 	mustWrite(dest+".000.vclip", "clip0")
 	mustWrite(dest+".001.vclip", "clip1")
 	mustWrite(dest+".dec", "decrypted")
+	// 3.2.0 命名分片与轨道清单（视频/音频 stem 相同，必须按各自扩展名匹配）。
+	mustWrite(clipPath(dest, 0), "newclip0")
+	mustWrite(clipPath(dest, 1), "newclip1")
+	mustWrite(trackManifestPath(dest), "{}")
 
 	// 不该删：.aria2（存在即未完成，不归这里管）、名字相近的假分片、live 会话目录里的分段。
 	mustWrite(dest+".aria2", "control")
 	mustWrite(dest+".abc.vclip", "not-a-shard")
+	// 同 stem 的另一条轨（video.mp4 的 .vclip）不属于 dest 这条音频轨，不能误删。
+	otherTrack := filepath.Join(dir, "video.mp4")
+	mustWrite(clipPath(otherTrack, 0), "video-shard")
 	session := filepath.Join(dest + ".segs")
 	if err := os.MkdirAll(filepath.Join(session, "session-20260101_000000"), 0o755); err != nil {
 		t.Fatal(err)
@@ -196,12 +208,13 @@ func TestCleanupResidueMatrix(t *testing.T) {
 
 	cleanupResidue(dest)
 
-	for _, gone := range []string{dest + ".tmp", dest + ".tmp.meta", dest + ".000.vclip", dest + ".001.vclip", dest + ".dec"} {
+	for _, gone := range []string{dest + ".tmp", dest + ".tmp.meta", dest + ".000.vclip", dest + ".001.vclip", dest + ".dec",
+		clipPath(dest, 0), clipPath(dest, 1), trackManifestPath(dest)} {
 		if _, err := os.Stat(gone); !os.IsNotExist(err) {
 			t.Errorf("应当清理残留：%s（err=%v）", filepath.Base(gone), err)
 		}
 	}
-	for _, kept := range []string{dest + ".aria2", dest + ".abc.vclip", filepath.Join(session, "session-20260101_000000", "seg-000.flv")} {
+	for _, kept := range []string{dest + ".aria2", dest + ".abc.vclip", filepath.Join(session, "session-20260101_000000", "seg-000.flv"), clipPath(otherTrack, 0)} {
 		if _, err := os.Stat(kept); err != nil {
 			t.Errorf("不该删：%s（%v）", kept, err)
 		}

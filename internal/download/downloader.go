@@ -207,6 +207,11 @@ func (c DownloadConfig) retryDelay() time.Duration {
 // the caller falls back to single-threaded download (upstream NotSupportedException).
 var ErrRangeNotSupported = fmt.Errorf("服务器不支持 Range 请求")
 
+// errRemoteResourceChanged：分片请求带 If-Range 却收到 200——远端对象已变化（上游 v1.7.12 Q5
+// 的 RemoteResourceChangedException）。分片模式不能把完整响应当单片，且其它分片可能属于旧版本：
+// 整轨分片与清单必须清空，按可重试错返回页面级重试重新探测。
+var errRemoteResourceChanged = errors.New("远端资源已变化（If-Range 未命中），已清理分片重新探测")
+
 // probeResult is the outcome of a HEAD probe of a download URL.
 type probeResult struct {
 	size         int64
@@ -215,15 +220,20 @@ type probeResult struct {
 	lastModified string
 }
 
-// resumeManifest 是 .tmp 的旁车清单（上游 ResumeManifest）：身份存**稳定身份**（剥离会刷新的
-// 签名参数），不是完整签名 URL——媒体 URL 的 deadline/sign 每次请求都刷新，用完整 URL 比较
-// 会让同一资源永远无法跨进程续传（上游 v1.6.20 StableResourceIdentity）。URL 字段兼容旧清单。
+// resumeManifest 是 .tmp（单线程）或轨道清单（多线程首分片，3.2.0 C）的旁车清单
+// （上游 ResumeManifest）：身份存**稳定身份**（剥离会刷新的签名参数），不是完整签名 URL
+// ——媒体 URL 的 deadline/sign 每次请求都刷新，用完整 URL 比较会让同一资源永远无法跨进程续传
+// （上游 v1.6.20 StableResourceIdentity）。URL 字段兼容旧清单。
+//
+// SegmentSize 只由多线程轨道清单写入（上游 v1.7.12 Q6 的 SegmentSizeBytes）：后续分片的绝对
+// 偏移由分片大小决定，只比 URL/总长会在调整 --thread-segment-size 后把旧分片前缀拼到新偏移。
 type resumeManifest struct {
 	Identity     string `json:"identity"`
 	URL          string `json:"url,omitempty"`
 	Size         int64  `json:"size"`
 	ETag         string `json:"etag,omitempty"`
 	LastModified string `json:"last_modified,omitempty"`
+	SegmentSize  int64  `json:"segment_size,omitempty"`
 }
 
 // signatureQueryKeys 是每次请求都会刷新的 query 参数（上游 SignatureQueryKeys）：
@@ -309,6 +319,18 @@ func manifestMatchesProbe(m resumeManifest, identity string, size int64, etag, l
 		return false
 	}
 	return true
+}
+
+// trackManifestMatches 判断多线程轨道清单是否仍代表当前轨道（上游 v1.7.12 Q6 /
+// CanResumeFromAsync 的 SegmentSizeBytes 参数）：身份/总长/校验器沿用 .tmp 清单同一套规则，
+// 另要求清单记录的分片布局与本次规划的 segmentSize 一致。只中断未改分片大小时才能真正逐片
+// 续传；改过 --thread-segment-size（或旧清单没有布局信息）时，分片长度可能"对"，但后续分片的
+// 绝对偏移已错位，拼出来就是混合内容——必须整轨清空重下。
+func trackManifestMatches(m resumeManifest, identity string, size, segmentSize int64, etag, lastModified string) bool {
+	if segmentSize > 0 && m.SegmentSize != segmentSize {
+		return false
+	}
+	return manifestMatchesProbe(m, identity, size, etag, lastModified)
 }
 
 // DownloadFile downloads a URL to a local file, with optional multi-threading,
@@ -487,7 +509,8 @@ func verifyExistingTarget(ctx context.Context, url, destPath string, probedSize 
 // 删：
 //   - dest.tmp（单线程下载的断点文件）；
 //   - dest.tmp.meta（单线程续传清单，singleDownload 的 metaPath = tmp + ".meta"）；
-//   - dest.NNN.vclip（多线程分片，clipPath 的命名，仅匹配「数字+vclip」形态）；
+//   - 多线程分片（3.2.0 D-8 命名 00000_<stem>.vclip/.aclip）与轨道续传清单；
+//   - 旧命名 dest.NNN.vclip（3.1.x 及更早，仅匹配「数字+vclip」形态）；
 //   - dest.dec（DRM 解密的唯一临时件）；
 //   - dest.segs（live 分段根目录）——**仅当它是空目录**。
 //
@@ -508,7 +531,10 @@ func cleanupResidue(destPath string) {
 	removeIfExists(destPath + ".tmp.meta")
 	removeIfExists(destPath + ".dec")
 
-	// 多线程分片：精确匹配 <base>.<数字>.vclip，避免误删同目录下的同名兄弟文件。
+	// 多线程分片与轨道清单（3.2.0 命名）：视频与音频 stem 相同，按扩展名精确匹配各自分片。
+	removeTrackClips(destPath)
+
+	// 旧命名分片：精确匹配 <base>.<数字>.vclip，避免误删同目录下的同名兄弟文件。
 	dir := filepath.Dir(destPath)
 	base := filepath.Base(destPath)
 	if entries, err := os.ReadDir(dir); err == nil {
@@ -528,6 +554,38 @@ func cleanupResidue(destPath string) {
 	// live 分段根目录：只在空目录时收掉（会话目录里的分段不碰）。
 	if entries, err := os.ReadDir(destPath + ".segs"); err == nil && len(entries) == 0 {
 		removeIfExists(destPath + ".segs")
+	}
+}
+
+// removeTrackClips 删除某个目标路径的多线程分片与轨道续传清单（3.2.0 D-8 命名）。
+//
+// 只认「5 位数字_<stem><.vclip|.aclip>」与首分片旁车清单：视频 xxx.mp4 与音频 xxx.m4a 的
+// stem 相同，必须按扩展名区分，否则清理视频残留会误删音频轨可续传的分片。旧命名
+// <dest>.<数字>.vclip 的地址形态不同，由 cleanupResidue 的旧前缀循环单独回收（不迁移）。
+func removeTrackClips(destPath string) {
+	dir := filepath.Dir(destPath)
+	ext := filepath.Ext(destPath)
+	stem := strings.TrimSuffix(filepath.Base(destPath), ext)
+	clipExt := clipExtForTrack(destPath)
+	const prefixLen = 5
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if e.IsDir() || !strings.HasSuffix(name, clipExt) {
+				continue
+			}
+			body := strings.TrimSuffix(name, clipExt)
+			if len(body) != prefixLen+1+len(stem) || body[prefixLen] != '_' ||
+				!isAllDigits(body[:prefixLen]) || !strings.HasSuffix(body, stem) {
+				continue
+			}
+			if err := os.Remove(filepath.Join(dir, name)); err == nil {
+				util.LogDebug("已清理残留: %s", name)
+			}
+		}
+	}
+	if manifest := trackManifestPath(destPath); os.Remove(manifest) == nil {
+		util.LogDebug("已清理残留: %s", manifest)
 	}
 }
 
@@ -638,7 +696,7 @@ func DownloadFile(ctx context.Context, url, destPath string, cfg DownloadConfig)
 	}
 
 	if multi && pr.ranges && pr.size > int64(cfg.segmentSize())*1024*1024 {
-		err := multiThreadDownload(ctx, url, destPath, pr.size, cfg)
+		err := multiThreadDownload(ctx, url, destPath, pr, cfg)
 		if err == ErrRangeNotSupported {
 			util.LogWarn("服务器可能并不支持多线程下载, 请使用 --multi-thread false")
 			if err := singleDownload(ctx, url, destPath, pr, cfg); err != nil {
@@ -1213,7 +1271,13 @@ func (g *shardGroup) err() error {
 
 // multiThreadDownload downloads segments concurrently, validates range responses
 // and falls back to single-threaded download when the server ignores Range.
-func multiThreadDownload(ctx context.Context, url, destPath string, size int64, cfg DownloadConfig) error {
+//
+// 3.2.0 C（上游 v1.7.12 Q5/Q6）：分片按 00000_<stem>.vclip/.aclip 命名；轨道级续传清单挂在
+// 首分片名下并在下载前写入；存在任意旧分片时先用清单校验资源身份与分片布局（segmentSize），
+// 不符就一次性清空重下；已完整分片跳过并计入进度，部分分片从已落盘长度之后续传；每个分片
+// 请求带 If-Range，服务器回 200 表示对象已换——整轨清空后按可重试错返回。
+func multiThreadDownload(ctx context.Context, url, destPath string, pr probeResult, cfg DownloadConfig) error {
+	size := pr.size
 	dir := filepath.Dir(destPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -1232,6 +1296,45 @@ func multiThreadDownload(ctx context.Context, url, destPath string, size int64, 
 		offset = end + 1
 		idx++
 	}
+
+	// 轨道级续传清单（上游 v1.7.12 Q6）：挂在首分片名下，记录整条轨道的身份、总长、分片布局
+	// （segmentSize）与校验器。分片由同一 URL 切出，身份不符（1080P→720P / AVC→HEVC）时若只按
+	// 「分片长度够」复用，长度相同的前缀会被拼进新资源；调整 --thread-segment-size 后旧分片的
+	// 偏移语义也会整体错位——所以 segmentSize 必须参与比对。
+	expectedClips := make([]string, len(clips))
+	for i, c := range clips {
+		expectedClips[i] = clipPath(destPath, c.idx)
+	}
+	segSizeBytes := clips[0].to - clips[0].from + 1
+	manifestPath := expectedClips[0] + ".manifest.json"
+	identity := stableResourceIdentity(url)
+	ifRange := selectIfRange(pr.etag, pr.lastModified)
+
+	// 中断可能只留下后续分片（首分片还没开始），所以「任一存在」就要校验；缺清单/损坏/身份或
+	// 布局不符都按不可信处理，一次性清空全部分片，避免把旧资源的前缀拼进新资源。
+	anyExisting := false
+	for _, p := range expectedClips {
+		if _, err := os.Stat(p); err == nil {
+			anyExisting = true
+			break
+		}
+	}
+	if anyExisting {
+		if m, ok := readTrackManifest(manifestPath); !ok ||
+			!trackManifestMatches(m, identity, size, segSizeBytes, pr.etag, pr.lastModified) {
+			util.LogDebug("多线程: 轨道分片资源身份不可信，删除全部分片后完整重下")
+			removeTrackClips(destPath)
+		}
+	}
+	// 下载第一片之前写清单：真正被中断时清单已落盘，下次才能确认已有分片的身份与布局。
+	writeTrackManifest(manifestPath, resumeManifest{
+		Identity:     identity,
+		URL:          url,
+		Size:         size,
+		ETag:         pr.etag,
+		LastModified: pr.lastModified,
+		SegmentSize:  segSizeBytes,
+	})
 
 	// 逐字节进度观察者（serve 的 SSE 数据源）随 ctx 进来，与单线程路径同一契约；
 	// 身份绑定在 destPath 上：分片聚合帧与单线程帧在服务端是同一个「文件」（同一条身份）。
@@ -1284,7 +1387,7 @@ func multiThreadDownload(ctx context.Context, url, destPath string, size int64, 
 				return
 			}
 
-			n, err := downloadRange(runCtx, url, destPath, c, size, cfg, reportProgress(c.idx))
+			n, err := downloadRange(runCtx, url, destPath, c, size, cfg, reportProgress(c.idx), ifRange)
 			if err == ErrRangeNotSupported {
 				notSupported.Store(true)
 				recordErr(err)
@@ -1309,12 +1412,17 @@ func multiThreadDownload(ctx context.Context, url, destPath string, size int64, 
 	<-progressStopped
 
 	if firstErr := group.err(); notSupported.Load() || firstErr != nil {
-		for _, c := range clips {
-			os.Remove(clipPath(destPath, c.idx))
-		}
 		if notSupported.Load() {
+			// 回退单线程：分片不再有消费者，清掉分片与清单，避免下次误用旧布局。
+			removeTrackClips(destPath)
 			return ErrRangeNotSupported
 		}
+		if errors.Is(firstErr, errRemoteResourceChanged) {
+			// 200 + If-Range：远端对象已换，其它分片可能属于旧版本，整轨清空后交给页面级重试。
+			removeTrackClips(destPath)
+			return firstErr
+		}
+		// 其它失败（网络/5xx/用户取消）保留已完成与部分分片及清单：下次运行逐片续传（上游同语义）。
 		return firstErr
 	}
 
@@ -1368,17 +1476,72 @@ type clipRange struct {
 	from, to int64
 }
 
+// clipExtForTrack 按目标扩展名判定轨道类型（上游 v1.7.12 D-8 的 IsVideoClipPath）：
+// .mp4（大小写不敏感）是视频轨 .vclip，其余是音频轨 .aclip。视频 xxx.mp4 与音频 xxx.m4a 的
+// stem 相同，必须靠扩展名把两条轨的分片隔离——否则清理视频残留会连带删掉音频轨的可续传分片。
+func clipExtForTrack(dest string) string {
+	if strings.EqualFold(filepath.Ext(dest), ".mp4") {
+		return ".vclip"
+	}
+	return ".aclip"
+}
+
+// clipPath 返回某条轨道第 idx 个分片的路径（上游 v1.7.12 D-8 命名）：
+// <dir>/<5 位序号>_<stem><.vclip|.aclip>。5 位对齐让目录内按名排序即分片顺序；旧命名
+// <dest>.<3 位序号>.vclip 3.2.0 起废弃，历史残留由 cleanupResidue 按旧前缀顺手回收（不迁移）。
 func clipPath(dest string, idx int) string {
-	return fmt.Sprintf("%s.%03d.vclip", dest, idx)
+	ext := filepath.Ext(dest)
+	stem := strings.TrimSuffix(filepath.Base(dest), ext)
+	return filepath.Join(filepath.Dir(dest), fmt.Sprintf("%05d_%s%s", idx, stem, clipExtForTrack(dest)))
+}
+
+// trackManifestPath 是轨道级续传清单的路径：挂在首分片名下（上游 v1.7.12 Q6：
+// 00000_<stem>.vclip.manifest.json），与单线程 .tmp.meta 的旁车语义互不干扰。
+func trackManifestPath(dest string) string {
+	return clipPath(dest, 0) + ".manifest.json"
+}
+
+// readTrackManifest 读取轨道清单；缺失/损坏/为空都按「不可信」处理（返回 false），
+// 调用方据此清空全部分片后完整重下。
+func readTrackManifest(path string) (resumeManifest, bool) {
+	var m resumeManifest
+	data, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(data, &m) != nil {
+		return m, false
+	}
+	return m, true
+}
+
+// writeTrackManifest 在下载第一片之前写入轨道清单（上游 v1.7.12 Q6）：真正被中断时清单已落盘，
+// 下次才能确认已有分片的身份与布局。先写同目录临时文件再 rename，避免进程被杀留下截断 JSON。
+// 写入失败不阻断下载（下次缺清单时拒绝续传、完整重下即可），只记 debug。
+func writeTrackManifest(path string, m resumeManifest) {
+	data, err := json.Marshal(m)
+	if err != nil {
+		util.LogDebug("写入轨道续传清单失败: %v", err)
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		util.LogDebug("写入轨道续传清单失败: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		util.LogDebug("写入轨道续传清单失败: %v", err)
+		_ = os.Remove(tmp)
+	}
 }
 
 // downloadRange downloads one byte range with per-clip retries and validates
-// that the server honored the requested offset.
+// that the server honored the requested offset. 3.2.0 C：分片文件本身就是续传素材——
+// 完整分片直接跳过，超长分片清空，部分分片从已落盘长度之后续传；每个请求带 If-Range。
 //
 // onProgress 收到的是**该分片自己的累计字节数**（不是增量）：聚合方按「新值 - 上次值」
-// 推进总量，重试时先上报 0 让总量回退，与上游 ProgressAggregator 同语义。
-func downloadRange(ctx context.Context, url, destPath string, clip clipRange, expectedTotal int64, cfg DownloadConfig, onProgress func(int64)) (int64, error) {
+// 推进总量，重试时先上报 0 让总量回退，与上游 ProgressAggregator 同语义；续传时上报的
+// 累计值包含磁盘上已就位的前缀。
+func downloadRange(ctx context.Context, url, destPath string, clip clipRange, expectedTotal int64, cfg DownloadConfig, onProgress func(int64), ifRange string) (int64, error) {
 	tmpPath := clipPath(destPath, clip.idx)
+	rangeLen := clip.to - clip.from + 1
 
 	// 候选链与单线程路径同语义：每个分片独立走一遍链，404/连接失败就换下一个候选
 	// （本仓有意差异，见 §4.33）。
@@ -1393,6 +1556,27 @@ func downloadRange(ctx context.Context, url, destPath string, clip clipRange, ex
 		}
 
 		n, err := func() (int64, error) {
+			// 每次尝试都重新读磁盘上的分片长度：上一轮已写入的字节是可信前缀，本轮从它之后
+			// 续传（上游 RangeDownloadToTmpAsync 的 downloadedBytes = FromPosition + 本地长度）。
+			start := clip.from
+			if info, statErr := os.Stat(tmpPath); statErr == nil {
+				switch {
+				case info.Size() == rangeLen:
+					// 分片已完整：不发请求，按整片进度上报（上游同款短路）。
+					if onProgress != nil {
+						onProgress(rangeLen)
+					}
+					return rangeLen, nil
+				case info.Size() > rangeLen:
+					// 超过规划长度（旧切分/写坏）：清空重下，否则合并出的产物会带多余尾部。
+					if truncErr := os.Truncate(tmpPath, 0); truncErr != nil {
+						return 0, truncErr
+					}
+				default:
+					start += info.Size()
+				}
+			}
+
 			client := cfg.Client.DownloadClient()
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, activeURL, nil)
 			if err != nil {
@@ -1402,7 +1586,12 @@ func downloadRange(ctx context.Context, url, destPath string, clip clipRange, ex
 				req.Header.Set("Referer", "https://www.bilibili.com")
 			}
 			req.Header.Set("User-Agent", cfg.userAgent())
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", clip.from, clip.to))
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, clip.to))
+			// 3.2.0 Q5：每个分片都带 If-Range（有校验器时），让服务器确认分片仍属于当前对象；
+			// 200 表示对象已换，分片模式不能把它当成单片内容（见下）。
+			if ifRange != "" {
+				req.Header.Set("If-Range", ifRange)
+			}
 			if cfg.Cookie != "" {
 				req.Header.Set("Cookie", cfg.Cookie)
 			}
@@ -1415,42 +1604,60 @@ func downloadRange(ctx context.Context, url, destPath string, clip clipRange, ex
 
 			switch {
 			case resp.StatusCode == http.StatusPartialContent:
+				contentRange := resp.Header.Get("Content-Range")
+				// 有界 Range 信任（上游 v1.7.12 Q3）：Content-Range 起始必须等于本次请求偏移
+				// （续传时是 clip.from + 本地已有字节数）。错位说明远端内容已变化或服务器行为
+				// 异常，响应体对应的区间不可信——清空本地分片并按可重试错返回。
+				if got := rangeStart(contentRange); got != start {
+					_ = os.Truncate(tmpPath, 0)
+					return 0, &rangeOffsetMismatchError{requested: start, actual: got}
+				}
 				// 产物校验：分片声明的内容总长必须与规划分片时的总长一致，否则拼出来的是另一份
 				// 资源的前缀——旧行为会把它当成功合并出去（每个分片的字节数都"对"）。
-				// 产物校验：分片声明的内容总长必须与规划分片时的总长一致，否则拼出来的是另一份
-				// 资源的前缀——旧行为会把它当成功合并出去（每个分片的字节数都"对"）。
-				if total := rangeTotal(resp.Header.Get("Content-Range")); total > 0 && expectedTotal > 0 && total != expectedTotal {
+				if total := rangeTotal(contentRange); total > 0 && expectedTotal > 0 && total != expectedTotal {
+					_ = os.Truncate(tmpPath, 0)
 					return 0, fmt.Errorf("分片总长与探测不一致：服务器声明 %d 字节，规划时探测到 %d 字节", total, expectedTotal)
 				}
-				if got := rangeStart(resp.Header.Get("Content-Range")); got >= 0 && got != clip.from {
-					return 0, fmt.Errorf("range request ignored: expected offset %d, got %d", clip.from, got)
-				}
 			case resp.StatusCode >= 200 && resp.StatusCode < 300:
+				if ifRange != "" {
+					// 200 + If-Range：服务器认为对象已变化。分片模式不能把完整响应当单片，
+					// 且其它分片可能属于旧版本——整轨清空后由页面级重试重新探测（Q5）。
+					return 0, errRemoteResourceChanged
+				}
 				// Server sent the full body: it does not support ranges.
 				return 0, ErrRangeNotSupported
 			default:
 				return 0, newHTTPStatusError(resp.StatusCode, "range request failed")
 			}
 
-			out, err := os.Create(tmpPath)
+			out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY, 0o644)
 			if err != nil {
 				return 0, err
 			}
 			defer out.Close()
-			counter := &countingWriter{w: out, onWrite: onProgress}
-			if _, err := io.Copy(counter, resp.Body); err != nil {
-				return counter.written, err
+			prefix := start - clip.from
+			if _, err := out.Seek(prefix, io.SeekStart); err != nil {
+				return 0, err
 			}
-			return counter.written, nil
+			counter := &countingWriter{w: out, onWrite: func(n int64) {
+				if onProgress != nil {
+					onProgress(prefix + n)
+				}
+			}}
+			if _, err := io.Copy(counter, resp.Body); err != nil {
+				return prefix + counter.written, err
+			}
+			return prefix + counter.written, nil
 		}()
 		if err == nil {
 			return n, nil
 		}
-		if err == ErrRangeNotSupported || ctx.Err() != nil {
+		if err == ErrRangeNotSupported || errors.Is(err, errRemoteResourceChanged) || ctx.Err() != nil {
 			return 0, err
 		}
 		lastErr = err
-		os.Remove(tmpPath)
+		// 保留已写入的分片前缀：下一次尝试（或下次运行）从它之后续传；确定性协议失败
+		// （分片总长矛盾/偏移错位）已在上面自行清空本地内容。
 		// 与单线程同一条分类策略（见 retry_policy.go）：分片 412 同样只在轮换 UA 后重试，
 		// 404/连接失败同样立刻换候选（镜像覆盖不全时会整片 404）。
 		plan := planTrackRetry(err, attempt, len(chain)-cur, cfg.retryDelay())

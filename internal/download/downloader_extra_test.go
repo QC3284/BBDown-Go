@@ -1,6 +1,9 @@
 package download
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestForceHTTPIfNeeded(t *testing.T) {
 	cases := []struct {
@@ -34,9 +37,30 @@ func TestRangeStart(t *testing.T) {
 	}
 }
 
+// TestClipPath 钉住 3.2.0 D-8 命名（上游 v1.7.12）：5 位序号 + "_" + stem + 按目标扩展名
+// 区分的 .vclip/.aclip。视频 xxx.mp4 与音频 xxx.m4a 的 stem 相同，必须靠扩展名隔离两条轨的
+// 分片，否则清理视频残留会误删音频轨可续传的分片。
+//
+// 变异验证：把 clipExtForTrack 固定成 ".vclip"（或序号改回收 "%03d" + "."），本用例红。
 func TestClipPath(t *testing.T) {
-	if got := clipPath("/tmp/video.mp4", 3); got != "/tmp/video.mp4.003.vclip" {
-		t.Errorf("clipPath = %q", got)
+	cases := []struct {
+		dest string
+		idx  int
+		name string
+	}{
+		{"/tmp/video.mp4", 3, "00003_video.vclip"},
+		{"/tmp/video.MP4", 0, "00000_video.vclip"}, // 扩展名大小写不敏感
+		{"/tmp/video.m4a", 12, "00012_video.aclip"},
+		{"/tmp/a.b/c.m4s", 7, "00007_c.aclip"},
+	}
+	for _, c := range cases {
+		got := clipPath(c.dest, c.idx)
+		if filepath.Base(got) != c.name {
+			t.Errorf("clipPath(%q, %d) 分片名 = %q, want %q", c.dest, c.idx, filepath.Base(got), c.name)
+		}
+		if filepath.Dir(got) != filepath.Dir(c.dest) {
+			t.Errorf("clipPath(%q, %d) 目录 = %q, want %q", c.dest, c.idx, filepath.Dir(got), filepath.Dir(c.dest))
+		}
 	}
 }
 
