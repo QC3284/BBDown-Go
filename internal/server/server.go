@@ -1519,13 +1519,23 @@ func (s *APIServer) persistFinishedTasks() {
 	// onto the same path and rename a half-written file into place.
 	tmp := s.taskFile + ".tmp-" + generateJobID()
 	// 任务记录含任务参数与状态：Unix 上属主私有（0600），并压住 umask 造成的宽松权限。
-	if err := os.WriteFile(tmp, data, util.SecureFileMode()); err != nil {
+	if err := writeTaskSnapshot(tmp, data, util.SecureFileMode()); err != nil {
+		// 写失败时可能已经落了半截临时文件：删掉再返回，否则每失败一次就在任务
+		// 清单旁边多一个新名字的残片（upstream f26089f 的清理语义；上游同时把
+		// 序列化改成直接写流，我们这份清单在内存里已经 marshal 好，只补清理）。
+		os.Remove(tmp)
 		return
 	}
 	util.TightenFilePermissions(tmp)
 	if err := os.Rename(tmp, s.taskFile); err != nil {
 		os.Remove(tmp)
 	}
+}
+
+// writeTaskSnapshot 把任务清单快照写进 path。做成变量是为了让用例注入
+// 「写了一半然后失败」的写入器——磁盘写失败的清理路径没法靠真实磁盘稳定触发。
+var writeTaskSnapshot = func(path string, data []byte, mode os.FileMode) error {
+	return os.WriteFile(path, data, mode)
 }
 
 func (s *APIServer) loadFinishedTasks() {
