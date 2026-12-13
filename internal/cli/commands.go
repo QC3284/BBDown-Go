@@ -376,6 +376,8 @@ func runWatchLater(cmd *cobra.Command, args []string) error {
 		wf := workflow.New(opt, client)
 		wf.SetAudioLanguage(optAudioLanguage) // t79：与主下载路径同一开关
 		wf.SetAudioFormat(optAudioFormat)     // 3.1.1：仅音频封装格式（与主下载路径同一开关）
+		// 多P页间事件行（task-15 Gap1-B）：与主下载路径同一门控（交互终端 + 非机器输出）。
+		installPageProgress(wf, opt, optProgressJSON, time.Now())
 		if err := wf.Run(ctx); err != nil {
 			if errors.Is(err, context.Canceled) {
 				return silenceOnCancel(cmd, err)

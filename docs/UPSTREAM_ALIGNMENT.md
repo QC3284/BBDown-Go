@@ -1175,3 +1175,42 @@ SubtitleItem{lan=3,lanDoc=4,subtitleUrl=5}）。只手解三个字段（手写 v
 - **TV 竖屏 is_proj=1（对齐 BBDownT v2.2.3 ee72765）**：非番剧 TV playurl 请求追加 is_proj=1，番剧路径不带。
 - **归档语义（对齐 173e441，队长拍板 2026-12-13）**：归档 tracker 从稿件全部页构造；任一页未完成不写归档；-I 不读写归档。**行为变更（有意对齐）**：-I 对已归档稿件照常检查（不跳过）；部分分P下载不再提前归档。
 - **四小硬化（f26089f / 5be87f3 / 2be6d32 / 1f39177）**：serve 快照写失败清理临时文件；归档查询流式有界读取（16KiB、命中即停）；国际站字幕空 episode id 跳过 + 畸形响应 LogDebug；跳检识别前导零分P文件（宽度 1..max(3,页数位数) 并集，含两代历史口径）。**尚未对齐**：5be87f3 的 BOM 前置处理未移植（登记待跟进）；1f39177 的 VideoOnly 抑制分支未移植（登记待跟进）。
+
+### 4.80 第七十五轮：多P页间事件行聚合（UI Gap1-B，3.2.0）
+
+- **交互终端多P聚合事件行（有意偏离：上游无此事件行）**：每个成功分P完成后打印一行
+  `[i/N] P{index} 完成 · 累计 … · 平均 … · 预计共 … · 预计剩余 …`；`internal/download/` 的进度条渲染一行不动，
+  本行是进度条之外的整体视图。用户价值：多P长任务能直接看到「已完成几页 + 全程预计大小/剩余时间」，
+  不必靠分P进度条心算剩余页数。
+- **机器契约逐字不变（有意取舍）**：仅 stdout 是交互终端、且未开 `--progress-json` / `-I` / `--print-urls` / `--info-json`
+  时安装；管道 / serve 子进程 / CI 日志不出现该行。单P任务、归档跳过页、失败页都不打行，失败页不占 `i`。
+- **口径（用户 2026-12-13 拍板）**：预计共（字节）= 累计字节 × (总 Dur / 已完成 Dur)；
+  预计剩余（时间）= 任务已耗时 × (剩余 Dur / 已完成 Dur)——时长加权外推到全部页的**全程总估计**。
+  已完成 Dur=0、累计字节=0、总 Dur=0 时省略两项（退化为「累计 + 平均」事实行）；累计字节只算
+  已完成页主产物 stat 成功者，平均速率与 batchSummary 同口径（bytes / 任务已耗时）。
+  行超宽用 `TruncateDisplay` 截断加「…」，80/100/120 列零超宽（宽度表回归）。
+- **实现接缝**：workflow 导出 `OnPageDone func(PageDoneEvent)`（Index / PageCount / DurSec / RemainingDurSec / ProductPath），
+  只由页循环成功路径调用；CLI `installPageProgress` 负责门控安装。用例 internal/workflow/page_done_test.go、
+  internal/cli/batchprogress_test.go；变异验证（编辑器改回）逐项变红：撤钩子调用 / 撤门控 / 撤单P抑制 / 撤主产物记录。
+
+### 4.81 第七十六轮：收尾失败清单（UI Gap2-A，3.2.0）
+
+- **交互终端收尾失败清单（有意偏离：上游只在屏幕日志里逐条打失败）**：整批任务结束后，在收尾汇总
+  `下载完成：成功 N 个，失败 M 个…` 之后打印一份清单，三种形状：多目标时每个失败目标一行
+  `✗ {target}  {err}` + 该目标的分P子行 `    · P{idx}  {Stage}失败：{Reason}`；单目标多P 只打子行
+  （不打 `✗` 目标行）；单目标单P 只留一行 resume 提示。用户价值：多目标/多P 长任务失败后不必
+  回翻整屏日志找「哪个目标的哪一P 卡在哪一步」。
+- **数据源与文案一致性（有意取舍）**：分P失败原因由 workflow 在页循环里收集
+  （`PageFailure{Index, Stage, Reason}`，`Stage` ∈ 解析/下载/混流/其它），`Reason` 与屏幕日志同一句；
+  取消（Ctrl+C）不记为失败；`共 %d 个分P下载失败：%s` 错误文案与 webhook 终态语义逐字不变。
+  `PageTotalPages`（归档跳过页不计）让 CLI 区分「单P 失败」与「多P 中某一P 失败」。
+- **resume 提示**：`→ N 个任务已登记待处理，运行 bbdown resume 重试（已完成的 P 自动跳过）`；
+  单目标为「该任务」。与 `upsertPending` 的登记动作一一对应（失败目标仍照旧登记）。
+- **机器契约静默（有意取舍）**：仅 stdout 是交互终端且未开 `--progress-json` / `-I` / `--print-urls` /
+  `--info-json` 时打印；管道 / serve 子进程 / CI 日志的 stdout/stderr 与改动前逐字一致。
+- **观感**：`✗` 红、`→` 暗黄、框线与标题灰；每行按显示宽度截断加「…」，清单宽度封顶 80 列
+  （80/100/120 列零超宽回归）。
+- **实现接缝**：workflow 导出 `PageFailures` / `PageTotalPages`（Run 返回后同 goroutine 读取）；
+  CLI `internal/cli/batchfailure.go` 负责纯格式化与门控打印。用例 internal/workflow/page_failure_test.go、
+  internal/cli/batchfailure_test.go；变异验证（编辑器改回）逐项变红：撤 `PageFailures` 收集 / 撤清单门控 /
+  撤单P 子行抑制 / 撤宽度封顶。

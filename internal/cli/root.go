@@ -947,6 +947,7 @@ func downloadTargets(ctx context.Context, cmd *cobra.Command, cfg config.MyOptio
 	var batchBytes atomic.Int64 // 本批落盘字节数（OnSaved 累计）
 
 	var firstErr error
+	var failureList []batchFailure // 收尾失败清单（UI Gap2-A，仅交互终端打印）
 	failures := runTargets(ctx, targets, func(ctx context.Context, target string) error {
 		one := cfg
 		one.URL = target
@@ -963,6 +964,10 @@ func downloadTargets(ctx context.Context, cmd *cobra.Command, cfg config.MyOptio
 				batchBytes.Add(n)
 			}
 		}
+		// 多P页间事件行（task-15 Gap1-B）：交互终端才安装；非交互/机器输出模式
+		// 不安装，stdout 与改动前逐字一致。
+		targetStarted := time.Now()
+		installPageProgress(wf, one, optProgressJSON, targetStarted)
 		err := wf.Run(ctx)
 		// Ctrl+C 取消：静默 cobra 的 "Error:" 与 usage 输出，由 Execute 统一提示。
 		if errors.Is(err, context.Canceled) {
@@ -978,6 +983,15 @@ func downloadTargets(ctx context.Context, cmd *cobra.Command, cfg config.MyOptio
 			}
 			if perr := upsertPending(cfg.WorkDir, target, err.Error()); perr != nil {
 				util.LogWarn("记录未完成任务失败: %v", perr)
+			}
+			// 收尾清单只收真实失败：Ctrl+C 取消已有统一提示，不算「下载失败」。
+			if !errors.Is(err, context.Canceled) {
+				failureList = append(failureList, batchFailure{
+					Target:     target,
+					ErrText:    err.Error(),
+					Pages:      wf.PageFailures,
+					TotalPages: wf.PageTotalPages,
+				})
 			}
 		} else if rerr := removePending(cfg.WorkDir, target); rerr != nil {
 			util.LogWarn("清理未完成任务失败: %v", rerr)
@@ -996,6 +1010,10 @@ func downloadTargets(ctx context.Context, cmd *cobra.Command, cfg config.MyOptio
 		bytes:     batchBytes.Load(),
 		products:  productsUnknown,
 	}))
+	// UI Gap2-A：失败清单紧跟在收尾汇总后面；非交互/机器输出模式下整段不出现。
+	if failures > 0 && failureListAllowed(cfg, optProgressJSON) {
+		printFailureList(failureList, len(targets))
+	}
 	if failures > 0 {
 		if failures == 1 && firstErr != nil {
 			return firstErr

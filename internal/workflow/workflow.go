@@ -62,6 +62,41 @@ type Workflow struct {
 	// collect SavePaths).
 	OnSaved func(path string)
 
+	// OnPageDone, when non-nil, is called once per successfully downloaded page
+	// (task-15). Only Run's page loop calls it: archived/skipped pages and failed
+	// pages never fire an event. The CLI uses it for the multi-P aggregate line;
+	// internal/download's progress bar and --progress-json are untouched.
+	OnPageDone func(PageDoneEvent)
+
+	// pageProduct is the primary output path of the page downloadOnePage just
+	// finished ("" for modes without a single main product, e.g. -I). Run reads
+	// it when the page succeeded to fill PageDoneEvent.ProductPath. A Workflow
+	// instance belongs to one task/target and the page loop is sequential, so no
+	// locking is needed.
+	pageProduct string
+
+	// pageDownloadFn overrides the per-page downloader in tests (production is
+	// nil -> downloadOnePage). It exists so the page loop's aggregation/error
+	// behavior can be tested without a live API.
+	pageDownloadFn func(ctx context.Context, page entity.Page) bool
+
+	// PageFailures collects one structured record per failed page of the last run
+	// (task-16, UI Gap2-A). Filled by the page loop after downloadOnePage returns
+	// false; cancellation never records a failure (the loop returns ctx.Err()
+	// first). Run resets it at the start of every run; callers read it after Run
+	// returns in the same goroutine, so no locking is needed.
+	PageFailures []PageFailure
+
+	// PageTotalPages is how many pages the last run planned to download (archived
+	// pages excluded). The CLI needs it to tell a single-page task from a multi-P
+	// task with one failed page — PageFailures alone cannot distinguish them.
+	PageTotalPages int
+
+	// pageFailure is the failure downloadOnePage recorded for the page it is
+	// currently processing (nil = no failure). Reset before each page; consumed
+	// by the page loop when the page fails.
+	pageFailure *PageFailure
+
 	// m3u 累积本次运行的播放列表（--write-m3u）。由 Run 开头重置：同一个 Workflow 连着跑
 	// 两个地址时，不能让上一个稿件的产物混进这一个的列表。
 	m3u *m3uPlaylist
@@ -80,6 +115,50 @@ type Workflow struct {
 	subtitleSidecar subtitleSidecarState
 }
 
+// PageDoneEvent describes one successfully downloaded page of a multi-P task
+// (task-15). It is emitted only on success: archived/skipped pages and failed
+// pages never produce an event.
+type PageDoneEvent struct {
+	// Index is the real page number shown to the user (1-based, not the loop
+	// position).
+	Index int
+	// PageCount is how many pages this run still has to download (archived
+	// pages excluded); the CLI suppresses the aggregate line when it is 1.
+	PageCount int
+	// DurSec is this page's declared duration in seconds (0 when unknown).
+	DurSec int
+	// RemainingDurSec is the summed duration of the pages still to download
+	// after this one, measured against the run's planned total. A failed page's
+	// planned duration stays in the total (the estimate projects onto everything
+	// this run set out to download), so it remains in RemainingDurSec too.
+	// DurSec+RemainingDurSec lets the CLI derive the byte/ETA estimate from the
+	// same page metadata the workflow already has.
+	RemainingDurSec int
+	// ProductPath is the page's main output path; "" for -I/--print-urls and
+	// danmaku/subtitle-only modes that have no single main product.
+	ProductPath string
+}
+
+// PageFailure describes one failed page of a download run (task-16). Stage is one
+// of 解析 / 下载 / 混流 / 其它; Reason keeps the wording of the on-site log line
+// (without the leading indentation), so the closing failure list does not invent
+// a second vocabulary for the same failure.
+type PageFailure struct {
+	Index  int
+	Stage  string
+	Reason string
+}
+
+// Page failure stages, in the order a page moves through the pipeline. Kept
+// unexported: they are presentation strings for the CLI failure list, not an
+// API other packages should branch on.
+const (
+	pageStageParse    = "解析"
+	pageStageDownload = "下载"
+	pageStageMux      = "混流"
+	pageStageOther    = "其它"
+)
+
 // New creates a new Workflow.
 func New(cfg config.MyOption, client *util.HTTPClient) *Workflow {
 	return &Workflow{Cfg: cfg, HTTPClient: client}
@@ -95,6 +174,30 @@ func (w *Workflow) SetAudioLanguage(code string) {
 // Run 开头一次性做（validateAudioFormat）。
 func (w *Workflow) SetAudioFormat(f string) {
 	w.audioFormat = f
+}
+
+// markPageFailure records why downloadOnePage is failing without printing anything
+// (for sites whose log lines are already emitted, especially multi-line ones).
+func (w *Workflow) markPageFailure(stage, reason string) bool {
+	w.pageFailure = &PageFailure{Stage: stage, Reason: reason}
+	return false
+}
+
+// failPage records a page failure and prints it at error level; the returned
+// false lets call sites keep the existing "return false" shape.
+func (w *Workflow) failPage(stage, format string, args ...any) bool {
+	reason := fmt.Sprintf(format, args...)
+	util.LogError("%s", reason)
+	return w.markPageFailure(stage, reason)
+}
+
+// failPageWarn is failPage for sites that historically logged a warning (zero
+// tracks in --video-only/--audio-only, CoverOnly without a cover): the failure
+// still counts for the closing failure list, but stays a warning on screen.
+func (w *Workflow) failPageWarn(stage, format string, args ...any) bool {
+	reason := fmt.Sprintf(format, args...)
+	util.LogWarn("%s", reason)
+	return w.markPageFailure(stage, reason)
 }
 
 // InitSession prepares a session for non-download commands (watchlater / sub
@@ -278,50 +381,41 @@ func (w *Workflow) Run(ctx context.Context) error {
 	// 就会提前把整个稿件记为已下载（上游 v1.7.10 173e441）。-I 不参与归档。
 	tracker := w.archiveTrackerForRun(vInfo.PagesInfo)
 
-	var failedPages []int
-	for _, page := range pagesInfo {
-		if pagesCount > 1 && delay > 0 {
-			util.Log("停顿%d秒...", delay)
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(delay) * time.Second):
-			}
+	// 聚合进度（task-15）：N 只数本次真正要下载的页（归档跳过的不算），Dur 之和给 CLI 算
+	// 「预计共 / 预计剩余」时提供同一套分母。-I 时 tracker 为 nil、没有跳过，全部计入。
+	totalPages, totalDur := len(pagesInfo), 0
+	archivedAid := make(map[string]bool, len(pagesInfo))
+	for _, p := range pagesInfo {
+		if _, seen := archivedAid[p.Aid]; !seen {
+			archivedAid[p.Aid] = tracker != nil && w.checkAidArchived(p.Aid)
 		}
-
-		idx := 1
-		for i, p := range pagesInfo {
-			if p.Index == page.Index {
-				idx = i + 1
-				break
-			}
-		}
-		util.Log("开始解析P%d: %s... (%d of %d)", page.Index, page.Aid, idx, pagesCount)
-
-		// Archive skip（-I 不算归档：tracker 为 nil，已归档的稿件仍照常解析）
-		if tracker != nil && w.checkAidArchived(page.Aid) {
-			util.Log("aid: %s 已下载过, 跳过下载...", page.Aid)
-			tracker.OnSkipped(page.Aid)
+		if archivedAid[p.Aid] {
+			totalPages--
 			continue
 		}
+		totalDur += p.Dur
+	}
 
-		success := w.downloadOnePage(ctx, parserInst, page, vInfo, pagesInfo, aidOri, savePathFormat, apiType,
-			encodingPriority, dfnPriority, firstEncoding, lang, dlCfg,
-			downloadDanmaku, danmakuFormats)
-		if !success {
-			// Ctrl+C 等取消：立即退出，不再继续下一个分P。
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			failedPages = append(failedPages, page.Index)
-		}
-		if tracker != nil {
-			// The tracker holds the write back until every page of this aid is done.
-			if tracker.OnProcessed(page.Aid, success) {
-				w.saveAidArchived(page.Aid)
-				util.LogDebug("aid: %s 全部分P已完成, 已记录到 BBDown.archives", page.Aid)
-			}
-		}
+	failedPages, err := w.runPageLoop(ctx, pageLoopArgs{
+		parserInst:       parserInst,
+		vInfo:            vInfo,
+		pagesInfo:        pagesInfo,
+		aidOri:           aidOri,
+		savePathFormat:   savePathFormat,
+		apiType:          apiType,
+		encodingPriority: encodingPriority,
+		dfnPriority:      dfnPriority,
+		firstEncoding:    firstEncoding,
+		lang:             lang,
+		dlCfg:            dlCfg,
+		downloadDanmaku:  downloadDanmaku,
+		danmakuFormats:   danmakuFormats,
+		delay:            delay,
+		totalPages:       totalPages,
+		totalDur:         totalDur,
+	})
+	if err != nil {
+		return err
 	}
 
 	if w.Cfg.NotifyWebhook != "" {
@@ -340,11 +434,124 @@ func (w *Workflow) Run(ctx context.Context) error {
 	return nil
 }
 
+// pageLoopArgs carries the per-run locals the page loop needs. Pulled out so the
+// loop (and its OnPageDone accounting) is testable without a live API.
+type pageLoopArgs struct {
+	parserInst       *parser.Parser
+	vInfo            *entity.VInfo
+	pagesInfo        []entity.Page
+	aidOri           string
+	savePathFormat   string
+	apiType          string
+	encodingPriority map[string]int
+	dfnPriority      map[string]int
+	firstEncoding    string
+	lang             string
+	dlCfg            download.DownloadConfig
+	downloadDanmaku  bool
+	danmakuFormats   []string
+	delay            int
+	totalPages       int
+	totalDur         int
+}
+
+// runPageLoop downloads the selected pages in order and reports per-page success
+// through OnPageDone. Success-only is structural: the hook sits in the success
+// branch, so archived skips (continue above it) and failed pages never fire it.
+func (w *Workflow) runPageLoop(ctx context.Context, a pageLoopArgs) ([]int, error) {
+	tracker := w.archiveTrackerForRun(a.vInfo.PagesInfo)
+
+	// task-16：每次运行重新收集失败分P；PageTotalPages 让 CLI 区分「单P 失败」与
+	// 「多P 中某一P 失败」（后者才打缩进子行）。
+	w.PageFailures = nil
+	w.PageTotalPages = a.totalPages
+
+	pagesCount := len(a.pagesInfo)
+	var failedPages []int
+	doneDur := 0
+	for _, page := range a.pagesInfo {
+		if pagesCount > 1 && a.delay > 0 {
+			util.Log("停顿%d秒...", a.delay)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(a.delay) * time.Second):
+			}
+		}
+
+		idx := 1
+		for i, p := range a.pagesInfo {
+			if p.Index == page.Index {
+				idx = i + 1
+				break
+			}
+		}
+		util.Log("开始解析P%d: %s... (%d of %d)", page.Index, page.Aid, idx, pagesCount)
+
+		// Archive skip（-I 不算归档：tracker 为 nil，已归档的稿件仍照常解析）
+		if tracker != nil && w.checkAidArchived(page.Aid) {
+			util.Log("aid: %s 已下载过, 跳过下载...", page.Aid)
+			tracker.OnSkipped(page.Aid)
+			continue
+		}
+
+		var success bool
+		w.pageFailure = nil
+		if w.pageDownloadFn != nil {
+			success = w.pageDownloadFn(ctx, page)
+		} else {
+			success = w.downloadOnePage(ctx, a.parserInst, page, a.vInfo, a.pagesInfo,
+				a.aidOri, a.savePathFormat, a.apiType,
+				a.encodingPriority, a.dfnPriority, a.firstEncoding, a.lang, a.dlCfg,
+				a.downloadDanmaku, a.danmakuFormats)
+		}
+		if success {
+			doneDur += page.Dur
+			if w.OnPageDone != nil {
+				w.OnPageDone(PageDoneEvent{
+					Index:           page.Index,
+					PageCount:       a.totalPages,
+					DurSec:          page.Dur,
+					RemainingDurSec: a.totalDur - doneDur,
+					ProductPath:     w.pageProduct,
+				})
+			}
+		} else {
+			// Ctrl+C 等取消：立即退出，不再继续下一个分P。
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			failedPages = append(failedPages, page.Index)
+			if w.pageFailure != nil {
+				f := *w.pageFailure
+				f.Index = page.Index // 记录点只关心阶段/原因，序号由循环补齐
+				w.PageFailures = append(w.PageFailures, f)
+			} else {
+				// 兜底：downloadOnePage 返回 false 却没记原因（例如重试循环耗尽）。
+				w.PageFailures = append(w.PageFailures, PageFailure{
+					Index:  page.Index,
+					Stage:  pageStageOther,
+					Reason: "未知失败（未记录到日志）",
+				})
+			}
+		}
+		if tracker != nil {
+			// The tracker holds the write back until every page of this aid is done.
+			if tracker.OnProcessed(page.Aid, success) {
+				w.saveAidArchived(page.Aid)
+				util.LogDebug("aid: %s 全部分P已完成, 已记录到 BBDown.archives", page.Aid)
+			}
+		}
+	}
+	return failedPages, nil
+}
+
 func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page entity.Page, vInfo *entity.VInfo,
 	allPages []entity.Page, aidOri, savePathFormat, apiType string,
 	encodingPriority map[string]int, dfnPriority map[string]int, firstEncoding, lang string,
 	dlCfg download.DownloadConfig, downloadDanmaku bool, danmakuFormats []string) bool {
 
+	w.pageProduct = ""
 	title := vInfo.Title
 	pic := vInfo.Pic
 	pubTime := vInfo.PubTime
@@ -408,8 +615,7 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 		if err != nil {
 			attempt := retry + 1
 			if attempt >= pageRetryLimit {
-				util.LogError("P%d 解析失败（重试%d次后）: %v", page.Index, attempt, err)
-				return false
+				return w.failPage(pageStageParse, "P%d 解析失败（重试%d次后）: %v", page.Index, attempt, err)
 			}
 			logPageRetry(err, retryDelay)
 			select {
@@ -425,8 +631,7 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 		// 参数，静默保存默认音轨却挂所选语言后缀比不支持更糟。
 		audioLangs, currentAudioLang := ParseAudioLanguages(result.WebJSONString)
 		if err := w.resolveAudioLanguage(audioLangs, currentAudioLang); err != nil {
-			util.LogError("%v", err)
-			return false
+			return w.failPage(pageStageParse, "%v", err)
 		}
 
 		// 充电专属视频试看检测（上游：在排序/打印/下载前拦截，避免把试看片段当成功产物）。
@@ -441,7 +646,8 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 			if !w.Cfg.AllowPreview && !w.Cfg.OnlyShowInfo {
 				util.LogWarn("  已跳过。如需下载试看片段，请加 --allow-preview")
 				util.LogWarn("========================================")
-				return false
+				// 用户未允许试看而跳过：UI Gap2-A 的收尾清单也要能看到这一页为何没产物。
+				return w.markPageFailure(pageStageParse, "已跳过。如需下载试看片段，请加 --allow-preview")
 			}
 			if w.Cfg.OnlyShowInfo {
 				util.LogWarn("  仅解析模式，以下流信息对应的是试看片段")
@@ -488,16 +694,16 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 		// 稿件会一件产物都不出却报成功（假成功）。
 		if (len(result.VideoTracks) > 0 || len(result.AudioTracks) > 0) && len(result.Clips) == 0 {
 			if len(result.VideoTracks) == 0 {
-				util.LogWarn("没有找到符合要求的视频流")
 				if w.Cfg.VideoOnly {
-					return false
+					return w.failPageWarn(pageStageParse, "没有找到符合要求的视频流")
 				}
+				util.LogWarn("没有找到符合要求的视频流")
 			}
 			if len(result.AudioTracks) == 0 {
-				util.LogWarn("没有找到符合要求的音频流")
 				if w.Cfg.AudioOnly {
-					return false
+					return w.failPageWarn(pageStageParse, "没有找到符合要求的音频流")
 				}
+				util.LogWarn("没有找到符合要求的音频流")
 			}
 		}
 
@@ -526,8 +732,7 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 				Clips:       result.Clips,
 			})
 			if err != nil {
-				util.LogError("生成元数据 JSON 失败: %v", err)
-				return false
+				return w.failPage(pageStageOther, "生成元数据 JSON 失败: %v", err)
 			}
 			fmt.Print(body)
 			return true
@@ -691,8 +896,7 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 		if w.Cfg.AudioOnly {
 			ext, hint, err := audioOutputExt(selectedAudio, w.audioFormat)
 			if err != nil {
-				util.LogError("--audio-format 错误：%v", err)
-				return false
+				return w.failPage(pageStageOther, "--audio-format 错误：%v", err)
 			}
 			productExt, audioHint = ext, hint
 		}
@@ -709,6 +913,9 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 			return w.pageArtifactPath(p)
 		}
 		savePath := render(savePathFormat)
+		// 主产物路径先记下：OnPageDone 用它统计累计字节（命中的历史命名候选会在跳过分支里
+		// 改写成真实存在的那条路径）。
+		w.pageProduct = savePath
 		// 提示文案统一带一个 %s（产物文件名占位符）；默认 FLAC 那一行与 3.1.1 已发布输出逐字一致。
 		if audioHint != "" {
 			util.Log(audioHint, filepath.Base(savePath))
@@ -742,6 +949,8 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 		// Skip if exists（上游语义；含历史命名候选）。--overwrite 时跳过这一步：归档里想重下/重编码时
 		// 需要它，否则只能手动删文件（本仓新增开关，见 §4.44）。
 		if existingPath, ok := existingProductPath(w.Cfg.Overwrite, candidates); ok {
+			// 命中历史命名时产物在旧路径上；聚合行统计字节要 stat 真实文件。
+			w.pageProduct = existingPath
 			return w.handleExistingProduct(existingPath, title, page)
 		}
 		if w.Cfg.Overwrite {
@@ -781,8 +990,7 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 			if coverURL == "" {
 				// No cover resource: fail the page instead of reporting a zero-output
 				// success whose SavePath points at a file that was never created.
-				util.LogWarn("CoverOnly 模式无封面资源可下载")
-				return false
+				return w.failPageWarn(pageStageDownload, "CoverOnly 模式无封面资源可下载")
 			}
 			coverExt := filepath.Ext(coverURL)
 			if idx := strings.Index(coverExt, "?"); idx >= 0 {
@@ -791,8 +999,7 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 			newCover := strings.TrimSuffix(savePath, filepath.Ext(savePath)) + coverExt
 			os.MkdirAll(filepath.Dir(newCover), 0755)
 			if err := download.DownloadFile(ctx, coverURL, newCover, dlCfg); err != nil {
-				util.LogWarn("封面下载失败: %v", err)
-				return false
+				return w.failPageWarn(pageStageDownload, "封面下载失败: %v", err)
 			}
 			// Only drop the work dir when nothing else is in it.
 			if entries, err := os.ReadDir(page.Aid); err == nil && len(entries) == 0 {
@@ -932,7 +1139,8 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 			if w.Cfg.DecryptDrm {
 				util.LogError("此视频需要大会员登录才能获取完整DRM内容。")
 				util.LogError("请先运行: BBDown login  或使用 --cookie 参数")
-				return false
+				// 两行日志是一句完整提示，失败清单只收主句。
+				return w.markPageFailure(pageStageOther, "此视频需要大会员登录才能获取完整DRM内容。")
 			}
 			if w.Cfg.Interactive && !flvDfnPicked {
 				for i, q := range result.Dfns {
@@ -955,8 +1163,7 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 				reResult, err := p.ExtractTracks(ctx, aidOri, page.Aid, page.Cid, page.Epid,
 					w.Cfg.UseTvAPI, w.Cfg.UseIntlAPI, w.Cfg.UseAppAPI, firstEncoding, w.Cfg.DecryptDrm, selectedDfn)
 				if err != nil {
-					util.LogError("P%d 重新解析失败: %v", page.Index, err)
-					return false
+					return w.failPage(pageStageParse, "P%d 重新解析失败: %v", page.Index, err)
 				}
 				result = reResult
 			}
@@ -968,8 +1175,7 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 				segPath := filepath.Join(page.Aid, fmt.Sprintf("%s.P%d.%s.%s.mp4", page.Aid, page.Index, page.Cid, fmt.Sprintf("%0*d", width, i)))
 				util.Log("开始下载P%d视频, 片段(%d/%d)...", page.Index, i+1, len(result.Clips))
 				if err := download.DownloadFile(ctx, link, segPath, dlCfg); err != nil {
-					util.LogError("P%d 片段下载失败: %v", page.Index, err)
-					return false
+					return w.failPage(pageStageDownload, "P%d 片段下载失败: %v", page.Index, err)
 				}
 				segFiles = append(segFiles, segPath)
 			}
@@ -977,13 +1183,11 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 			util.Log("开始合并分段...")
 			videoPath = filepath.Join(page.Aid, fmt.Sprintf("%s.P%d.%s.mp4", page.Aid, page.Index, page.Cid))
 			if err := muxer.MergeFLV(ctx, segFiles, videoPath); err != nil {
-				util.LogError("P%d 合并分段失败: %v", page.Index, err)
-				return false
+				return w.failPage(pageStageMux, "P%d 合并分段失败: %v", page.Index, err)
 			}
 			// 产物校验：FLV 分段合并出来的文件就是产物（--skip-mux 时更是唯一下游就是用户）。
 			if err := verifyArtifact(videoPath, "视频"); err != nil {
-				util.LogError("P%d %v", page.Index, err)
-				return false
+				return w.failPage(pageStageDownload, "P%d %v", page.Index, err)
 			}
 			if w.Cfg.SkipMux {
 				if w.OnSaved != nil {
@@ -1005,7 +1209,7 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 			util.LogError("%v", planErr)
 			util.LogError("当前 DRM 外部件：%s", drm.DescribeAssets(drmPlanNow.Assets))
 			util.LogError("也可以先用 --no-decrypt-drm 关闭自动解密（产物保持加密格式）")
-			return false
+			return w.markPageFailure(pageStageOther, fmt.Sprintf("%v", planErr))
 		}
 		if drmPlanNow.Decrypt {
 			util.LogDebug("DRM 前置检查通过：%s", drm.DescribeAssets(drmPlanNow.Assets))
@@ -1022,8 +1226,7 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 				// the whole page (upstream retries the page body up to 3 times).
 				attempt := retry + 1
 				if attempt >= pageRetryLimit {
-					util.LogError("P%d 视频下载失败: %v", page.Index, err)
-					return false
+					return w.failPage(pageStageDownload, "P%d 视频下载失败: %v", page.Index, err)
 				}
 				logPageRetry(err, retryDelay)
 				if !sleepCtxLocal(ctx, retryDelay) {
@@ -1041,8 +1244,7 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 			if err := download.DownloadFile(ctx, selectedAudio.BaseURL, audioPath, withFallback(dlCfg, selectedAudio.BaseURL, origAudioURL, selectedAudio.BackupURLs...)); err != nil {
 				attempt := retry + 1
 				if attempt >= pageRetryLimit {
-					util.LogError("P%d 音频下载失败: %v", page.Index, err)
-					return false
+					return w.failPage(pageStageDownload, "P%d 音频下载失败: %v", page.Index, err)
 				}
 				logPageRetry(err, retryDelay)
 				if !sleepCtxLocal(ctx, retryDelay) {
@@ -1107,8 +1309,7 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 		// 保留原始轨道时它们就是最终产物，没有任何下游环节会再碰它们。
 		for _, art := range []struct{ path, what string }{{videoPath, "视频"}, {audioPath, "音频"}} {
 			if err := verifyArtifact(art.path, art.what); err != nil {
-				util.LogError("P%d %v", page.Index, err)
-				return false
+				return w.failPage(pageStageDownload, "P%d %v", page.Index, err)
 			}
 		}
 
@@ -1118,8 +1319,7 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 			// 内置）→ PATH」，而 drm.FindMp4decrypt 只有「显式 + PATH」——只带内置件的发布包里，
 			// 前置检查会通过、解密期却报「未找到 mp4decrypt」。
 			if err := w.decryptDrm(ctx, result, videoPath, audioPath, drmPlanNow.Assets.Mp4decrypt.Path); err != nil {
-				util.LogError("P%d DRM解密失败: %v", page.Index, err)
-				return false
+				return w.failPage(pageStageOther, "P%d DRM解密失败: %v", page.Index, err)
 			}
 		}
 
@@ -1164,13 +1364,11 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 				page.Points, pubTime, isHevc, backgroundMaterial, w.Cfg.MuxerTimeout)
 			if muxErr != nil {
 				os.Remove(muxPath)
-				util.LogError("合并失败: %v", muxErr)
-				return false
+				return w.failPage(pageStageMux, "合并失败: %v", muxErr)
 			}
 			if err := os.Rename(muxPath, savePath); err != nil {
 				os.Remove(muxPath)
-				util.LogError("合并产物落盘失败: %v", err)
-				return false
+				return w.failPage(pageStageMux, "合并产物落盘失败: %v", err)
 			}
 		} else if w.Cfg.AudioOnly && audioPath != "" {
 			os.Rename(audioPath, savePath)
