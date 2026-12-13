@@ -189,3 +189,34 @@ func TestPlayerMetadataSubtitleFallback(t *testing.T) {
 		t.Errorf("权威空字幕仍回退了 %d 次", n)
 	}
 }
+
+// TestPlayerMetadataFiltersAuthoritativeSubtitles 钉住合并路径的 t78 筛选接线
+// （3.2.0 J，qa task-58 F2-1）：权威 web 字幕清单同样必须吃 --subtitle-language /
+// --ai-subtitle-policy，否则登录态用户会绕过筛选（zh-CN/en-US 混入 = 用户可见旁路）。
+//
+// 变异验证：把 player_metadata.go 的 util.ApplySubtitleSelection(meta.Subtitles) 换成
+// meta.Subtitles 直通 → subsCache 里出现 en-US（2 条），用例红。
+func TestPlayerMetadataFiltersAuthoritativeSubtitles(t *testing.T) {
+	origLangs, origPolicy := util.SubtitleSelection()
+	t.Cleanup(func() { util.SetSubtitleSelection(origLangs, origPolicy) })
+	util.SetSubtitleSelection([]string{"zh"}, util.AISubtitleUnset)
+
+	t.Chdir(t.TempDir())
+	playerMetadataServer(t, `{"code":0,"data":{
+"view_points":[],
+"subtitle":{"subtitles":[
+{"lan":"zh-CN","subtitle_url":"//cdn.example/zh.json"},
+{"lan":"en-US","subtitle_url":"//cdn.example/en.json"}]}}}`)
+
+	cfg := config.DefaultMyOption()
+	cfg.Cookie = "SESSDATA=test"
+	client := util.NewHTTPClient(func() bool { return true }, func() string { return "" }, nil)
+	wf := New(cfg, client)
+	page := entity.Page{Index: 1, Aid: "1", Cid: "2", Title: "t", Dur: 100}
+	wf.fetchPagePlayerMetadata(context.Background(), &page)
+
+	got := wf.subsCache["2"]
+	if len(got) != 1 || got[0].Lan != "zh-CN" {
+		t.Fatalf("权威字幕必须按 --subtitle-language 筛选（期望仅 zh-CN），实际 %+v", got)
+	}
+}
