@@ -134,7 +134,7 @@ func buildBangumiPages(pages []interface{}, epID string) ([]entity.Page, string,
 			Cid:     gs(em, "cid"),
 			Epid:    gs(em, "id"),
 			Title:   titleText,
-			Dur:     gi(em, "duration"),
+			Dur:     bangumiPageDurationSec(em),
 			Res:     res,
 			PubTime: gi64(em, "pub_time"),
 		}
@@ -149,6 +149,23 @@ func buildBangumiPages(pages []interface{}, epID string) ([]entity.Page, string,
 		return nil, "", fmt.Errorf("未找到指定的剧集 ep%s：该季可能不含此集，或接口返回结构已变化（拒绝回退为整季下载）", epID)
 	}
 	return pagesInfo, index, nil
+}
+
+// bangumiPageDurationSec 把 season 接口的 episodes[].duration 换算成 Page.Dur 的秒语义。
+//
+// 上游 v1.7.10 8f8394a（承接 a6d78ae）：国内番剧 season 返回**毫秒**（实测 ep32374 =
+// 304458ms = 5 分 4 秒），而 Page.Dur 在普通稿件 view、课程等接口里都是秒；直接写入会让
+// 分P清单显示成 1000 倍时长，并让充电试看的时长交叉校验把正常番剧误判为试看片段。
+// 缺失/脏数据由 gi 落 0；负值按上游 Math.Max(0, …) 的同一口径归 0，除法截断与上游整数除法一致。
+//
+// 本仓国内版与国际版 season 共用这份映射（两边 episodes[].duration 同为毫秒口径），
+// 因此国际版分P时长也按秒显示；上游 8f8394a 只信任国内实测、把国际版置 0，此处是有意偏离。
+func bangumiPageDurationSec(em map[string]interface{}) int {
+	sec := gi(em, "duration") / 1000
+	if sec < 0 {
+		return 0
+	}
+	return sec
 }
 
 // parsePubTime reads publish.pub_time (string "yyyy-MM-dd HH:mm:ss") with a

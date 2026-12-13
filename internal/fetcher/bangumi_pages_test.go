@@ -5,8 +5,9 @@ import "testing"
 func TestBuildBangumiPagesSkipsPreviewsAndLocatesEpisode(t *testing.T) {
 	raw := []interface{}{
 		map[string]interface{}{"badge": "预告", "id": "1", "title": "PV"},
-		map[string]interface{}{"id": "100", "title": "第一话", "duration": 100},
-		map[string]interface{}{"id": "200", "title": "第二话", "long_title": "副标题", "duration": 200},
+		// duration 用 float64：真实路径上 episodes 由 encoding/json 解码，JSON number 是 float64。
+		map[string]interface{}{"id": "100", "title": "第一话", "duration": 100000.0},
+		map[string]interface{}{"id": "200", "title": "第二话", "long_title": "副标题", "duration": 200000.0},
 	}
 
 	// Previews never become downloadable pages, and indices stay dense (1..n).
@@ -22,6 +23,11 @@ func TestBuildBangumiPagesSkipsPreviewsAndLocatesEpisode(t *testing.T) {
 	}
 	if pages[1].Title != "第二话 副标题" {
 		t.Errorf("title = %q, want long_title appended", pages[1].Title)
+	}
+	// 上游 v1.7.10 a6d78ae/8f8394a：season 接口的 episodes[].duration 是毫秒，
+	// Page.Dur 的语义是秒（下游分P清单/体积估算都按秒用）。100000ms/200000ms 必须落成 100s/200s。
+	if pages[0].Dur != 100 || pages[1].Dur != 200 {
+		t.Errorf("durations = %d,%d; want 100,200（毫秒→秒换算）", pages[0].Dur, pages[1].Dur)
 	}
 	if index != "" {
 		t.Errorf("index = %q, want empty when no episode was requested", index)
@@ -62,5 +68,37 @@ func TestBuildBangumiPagesKeepsExplicitlyRequestedTrailer(t *testing.T) {
 	}
 	if len(pages) != 1 {
 		t.Errorf("pages = %d, want the 预告 filtered out", len(pages))
+	}
+}
+
+// TestBuildBangumiPagesConvertsSeasonDurationMilliseconds 迁移上游 a6d78ae 的时长断言口径：
+// season 接口 episodes[].duration 是毫秒（实测 ep32374 = 304458ms），Page.Dur 是秒；
+// 字段缺失、脏数据、负值都落 0（上游 Math.Max(0, GetInt32Safe/1000) 的同一口径）。
+func TestBuildBangumiPagesConvertsSeasonDurationMilliseconds(t *testing.T) {
+	raw := []interface{}{
+		// 上游 a6d78ae 的实测样本：304458ms = 5 分 4 秒。
+		map[string]interface{}{"id": "1", "title": "第一话", "duration": 304458.0},
+		map[string]interface{}{"id": "2", "title": "第二话"}, // 字段缺失
+		map[string]interface{}{"id": "3", "title": "第三话", "duration": -1000.0},
+		map[string]interface{}{"id": "4", "title": "第四话", "duration": "unknown"},
+		// 上游 8f8394a 的花絮断言：49000ms/62000ms -> 49s/62s。
+		map[string]interface{}{"id": "5", "title": "花絮一", "duration": 49000.0},
+		map[string]interface{}{"id": "6", "title": "花絮二", "duration": "62000"},
+		// 不足一秒的余数按上游整数除法截断。
+		map[string]interface{}{"id": "7", "title": "不足一秒", "duration": 999.0},
+	}
+
+	pages, _, err := buildBangumiPages(raw, "")
+	if err != nil {
+		t.Fatalf("buildBangumiPages: %v", err)
+	}
+	want := []int{304, 0, 0, 0, 49, 62, 0}
+	if len(pages) != len(want) {
+		t.Fatalf("pages = %d, want %d", len(pages), len(want))
+	}
+	for i, w := range want {
+		if pages[i].Dur != w {
+			t.Errorf("pages[%d].Dur = %d, want %d", i, pages[i].Dur, w)
+		}
 	}
 }

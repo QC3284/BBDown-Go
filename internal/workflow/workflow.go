@@ -424,8 +424,11 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 			return false
 		}
 
-		// 充电专属视频试看检测（上游：在排序/打印/下载前拦截，避免把试看片段当成功产物）
-		verdict := util.InspectUpower(vInfo.IsUpowerExclusive, vInfo.IsUpowerPlay, page.Dur, result.ActualDurationSec)
+		// 充电专属视频试看检测（上游：在排序/打印/下载前拦截，避免把试看片段当成功产物）。
+		// 声明时长按来源选择：国内番剧 season 的秒时长只用于显示/估算，不参与时长交叉校验
+		// （上游 c8c3843 的 ApplyPreviewPolicy 口径）；AV/BV 与 INTL 沿用 Page.Dur。
+		declaredDur := previewDeclaredDuration(aidOri, w.Cfg.UseIntlAPI, page.Dur)
+		verdict := util.InspectUpower(vInfo.IsUpowerExclusive, vInfo.IsUpowerPlay, declaredDur, result.ActualDurationSec)
 		if verdict.IsPreview {
 			util.LogWarn("========================================")
 			util.LogWarn("  充电专属视频")
