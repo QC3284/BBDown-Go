@@ -1237,3 +1237,26 @@ SubtitleItem{lan=3,lanDoc=4,subtitleUrl=5}）。只手解三个字段（手写 v
   internal/cli/subcheck_isolated_test.go（`--per-sub-dir` 遇损坏映射中止且不误报空清单）。
   变异验证（编辑器改回）：派生退回 `SanitizePathSegment`（Windows 矩阵红）/ 持久化校验退回旧口径
   （3 条 Windows 损坏行红）/ `PlanSubDirs` 吞掉映射错误（CLI 用例红）/ 隔离失败分支拼空路径（文案用例红）。
+
+### 4.83 第七十八轮：3.2.0 续传体系与上游增量（v1.7.11/v1.7.12 + BBDownT v2.2.1）——吸收与有意偏离
+
+- **A-D 多线程续传体系（吸收 v1.7.12 三步探测/闭区间/分片续传/If-Range/合并原子化）**：有意偏离——分片命名
+  `00000_<stem>.vclip/.aclip`（上游按序号+音视频扩展）、清单带 segment_size 校验、合并用 `.merging` 中间名
+  rename 提交（上游直写 dest 后 rename，事实等价，登记差异以对账）。
+- **E 候选链 5xx（吸收 v1.7.12 CDN 拒流恢复语义）**：叠加本仓 §4.33 候选链（原 URL 恒在链上）；5xx 且有候选
+  即换源、不退避。
+- **G C7 同 aid 工作目录串行化（吸收 v1.7.11 4317c6b）**：有意偏离——双作用域 pathLocks（workspace→product）
+  与上游单锁粒度不同；产物文件锁等待仍走 `context.Background()` 不可取消（qa task-49 F3-3 建议登记为既有
+  有意差异）。
+- **H C5 交互选流跨页重试按身份绑定（吸收 ffc0905/c1a02a0/5faab20/3596c05）**：有意偏离——身份解析做成
+  workflow 层辅助函数（上游在 DownloadPageExecution 内联）；背景音轨仍下载全部（上游按 extraAudioIndex
+  选一条，既有差异，qa task-50 F3-1 提示补记）。
+- **I C6 混流收尾（吸收 b67c7e8/e21b406）**：有意偏离——字幕文件保留（上游 finalizer 删除）；封面/失败时
+  清理 aid 目录未做（文档债，qa task-57 F3 注记）。
+- **J C8 章节+字幕合并一次请求（吸收 c202c83）**：有意偏离——请求不带 WBI 签名（避免 -352 风控）、INTL
+  走原 intl API1/API2。
+- **K C13 章节尾部「正片」合成（吸收 BBDownT v2.2.1 5e8197d）**：有意偏离——章节源 view_points（上游
+  clip_info_list 番剧专用）、空章节列表不合成、只补尾部不补中间空隙、lastEnd 取 max(End)（上游按排序后
+  末元素）。
+- **F D2 --per-sub-dir 持久化** 已登记 §4.82；**UI 两缺口**（页间事件聚合行/收尾失败清单）已登记
+  §4.80/§4.81。

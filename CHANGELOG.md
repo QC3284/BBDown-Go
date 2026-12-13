@@ -10,6 +10,27 @@
 [docs/UPSTREAM_ALIGNMENT.md](docs/UPSTREAM_ALIGNMENT.md) 的差异表逐条登记，
 候选清单与优先级见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
+## [3.2.0] - 2026-12-13
+
+**功能批次**（多线程续传体系 + UI 两缺口 + 上游 v1.7.11/v1.7.12 + BBDownT v2.2.1 增量 C5-C13；评估见 docs/aegis 2026-12-13 上游增量对照）。
+
+### 变更
+
+- **UI 两缺口**（观感经用户拍板）：页间事件聚合行（仅交互终端，含累计/平均/预计共/预计剩余，非 TTY 零输出）；收尾失败清单三形状（多目标 ✗ 行+子行 / 单目标多P 子行 / 单目标单P resume 提示）。差异登记 §4.80/§4.81。
+- **多线程续传体系**（v1.7.12 基线）：三步体积探测（HEAD→闭区间 GET→整 GET，跳过路径权威复核）；单线程闭区间首请求 + 权威总长修正一次（akamaized 403 开区间、缺总长降级不耗重试）；分片续传 + 轨道清单（00000_<stem>.vclip/.aclip、segment_size 校验、逐片跳过/截断/续传、200 换源清轨、If-Range）；合并原子化（.merging 临时产物 rename 提交）。
+- **候选链 5xx**：5xx 且有候选即换源（§4.33 语义不变），日志标注「目标返回 <code>（服务器错误，镜像/源站临时故障）」。
+- **--per-sub-dir 目录映射持久化**（D2）：目录名派生/校验统一 `util.GetValidFileName`（上游 PathUtil 同口径）。行为变化：默认 target-only 名 `mid:1` → `mid_1`（Windows 非法字符拦截）。
+- **同 aid 工作目录串行化**（v1.7.11 4317c6b）：serve 多任务同目标串行 + 可取消等待；文件锁键统一归一化。
+- **交互选流跨页重试按身份绑定**（C5）：视频 ID+Codecs+Res+FPS / 音频 ID+Codecs；媒体身份剥签名参数忽略主机；等码率歧义显式失败「重试时未找到之前选择的视频流/音频流」。
+- **混流收尾**（C6）：混流失败/取消清理输入、原子提交（rename 为提交点）、去固定 sleep、空产物显式失败「合并失败: 混流未产出有效文件」；字幕文件保留（有意偏离）。
+- **章节+字幕合并一次请求**（C8）：一次 /x/player/wbi/v2 取 view_points+登录态 web 字幕，缺失回退原路径；--skip-mux 等不再白发章节请求；请求不带 WBI 签名（有意偏离）。
+- **章节尾部「正片」合成**（C13，BBDownT v2.2.1 5e8197d）：章节未覆盖片尾（duration-lastEnd>1 秒）补 [lastEnd,duration]；空章节列表不合成、只补尾部（有意偏离）。
+- **修复**：--skip-mux/--cover-only/--danmaku-only/--sub-only/FLV 五处提前返回路径 pageProduct 指向真实产物（聚合行累计不再归零）+ AudioOnly skip-mux 落盘补 MkdirAll。
+
+### 说明
+
+- 差异登记 §4.80-§4.83；回归与变异：download/workflow/cli/substore 各批新增用例，qa 独立变异逐项变红后恢复（qa-task-46..48、49/50/57/58/59 结论见 docs/aegis）。
+- 版本位：功能批次 → **minor**（3.1.6 → 3.2.0）。
 ## [3.1.6] - 2026-12-13
 
 **修复批次**（上游 v1.7.10–v1.7.12 + BBDownT v2.2.1–v2.2.3 增量；评估见 docs/aegis 2026-12-13 上游增量对照）。
