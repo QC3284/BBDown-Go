@@ -622,6 +622,9 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 	vIndex := 0
 	aIndex := 0
 	selectionAsked := false
+	// dashSelection 记录用户手动选择的轨道身份；页重试重新解析后按身份绑定回同一条流，
+	// 而不是沿用会失效的旧下标（上游 DashTrackSelection，v1.7.12 ffc0905/c1a02a0）。
+	var dashSelection *dashTrackSelection
 	// FLV 分支：用户选择的清晰度跨重试复用，重试时用同一清晰度重新解析
 	// （上游重试时不重新解析，会拿到错误清晰度的片段）。
 	flvDfnPicked := false
@@ -716,6 +719,17 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 		}
 		result.VideoTracks = download.SortVideoTracks(result.VideoTracks, dfnPriority, encodingPriority, w.Cfg.VideoAscending)
 		result.AudioTracks = download.SortAudioTracks(result.AudioTracks, encodingPriority, w.Cfg.AudioAscending)
+
+		// 页重试重新解析后，按身份把用户手选的轨道绑定回新列表（上游 c1a02a0：这一步必须在
+		// 任何「提前返回」之前——重试拿到的可能已经是不含所选轨道的列表，此时必须显式失败，
+		// 不能悄悄退回默认档或把别的轨道当成用户的选择）。
+		if dashSelection != nil {
+			resolvedVideo, resolvedAudio, err := dashSelection.resolve(result)
+			if err != nil {
+				return w.failPage(pageStageParse, "P%d %v", page.Index, err)
+			}
+			vIndex, aIndex = resolvedVideo, resolvedAudio
+		}
 
 		// 零轨道：dash 分支里没有任何视频流/音频流时要说出来，并按 only 模式判定失败
 		// （上游 Download.cs:553-563）。此前只清空轨道不报错，--video-only 遇到无视频流的
@@ -864,6 +878,8 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 				}
 			}
 			selectionAsked = true
+			// 只记录一次：重试时按身份重新绑定，不覆盖最初的选择。
+			dashSelection = newDashTrackSelection(result, vIndex, aIndex)
 		}
 
 		if len(result.VideoTracks) > vIndex {
@@ -1318,8 +1334,14 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 		// ClampRoleAudioIndex：越界钳到末位，列表为空则跳过该 role。此前本仓完全没下载这一路，
 		// 有配音的稿件产物里会缺配音轨。
 		if !w.Cfg.VideoOnly && len(result.RoleAudioList) > 0 {
+			// 配音轨用菜单里选中的音频序号原值（上游 DubbingAudioIndex）：页重试按身份重新绑定后
+			// aIndex 可能指向新列表里的不同位置，但配音轨的独立列表并没有随之重排。
+			extraAudioIndex := aIndex
+			if dashSelection != nil {
+				extraAudioIndex = dashSelection.dubbingAudioIndex
+			}
 			for i, role := range result.RoleAudioList {
-				roleIdx := clampRoleAudioIndex(aIndex, len(role.Audio))
+				roleIdx := clampRoleAudioIndex(extraAudioIndex, len(role.Audio))
 				if roleIdx < 0 {
 					continue
 				}
