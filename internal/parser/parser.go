@@ -48,23 +48,74 @@ func isVipRestricted(jsonStr string) bool {
 	return strings.Contains(jsonStr, "大会员专享限制")
 }
 
-// throwIfPlayLimited 对应上游 Parser.ThrowIfPlayLimited：result.play_check 里给了
-// limit_play_reason / play_detail 就说明接口判定不可播放，按原因给出可读文案
-// （只说「播放受限」会让用户无法判断是区域、付费、大会员还是未到时间）。
+// playScope 是 play_detail / play_video_type 表达的「当前身份能拿到多少内容」。
+// 与 limit_play_reason（限制原因）是两个正交维度：scope 是结果，reason 是缘由。
+// 上游 v1.7.10 2b8d94d/e96ad89/1f44f4e 把三态拆开处理，本仓按同一语义独立实现。
+type playScope int
+
+const (
+	playScopeUnknown playScope = iota
+	playScopeWhole             // 整片可播——正常响应，不得当成限制
+	playScopePreview           // 只下发试看片段（未登录 / 非大会员）
+	playScopeNone              // 对当前账号完全不可播放（下架、区域、未登录且无试看）
+)
+
+// classifyPlayScope 归一化 play_detail 取值；play_video_type 用同一套语义但取小写短词
+// （whole/preview/none），所以两种写法都接受（上游 1f44f4e 的 PlayScope 规则）。
+func classifyPlayScope(value string) playScope {
+	switch strings.ToUpper(strings.TrimSpace(value)) {
+	case "PLAY_WHOLE", "WHOLE":
+		return playScopeWhole
+	case "PLAY_PREVIEW", "PREVIEW":
+		return playScopePreview
+	case "PLAY_NONE", "NONE":
+		return playScopeNone
+	default:
+		return playScopeUnknown
+	}
+}
+
+// resolvePlayScopeValue 取本次响应的播放范围：play_detail 优先；缺失/空白时回退到
+// result.play_video_type（部分响应省略 play_check，只给后者——上游 1f44f4e 的回退口径）。
+func resolvePlayScopeValue(playCheck, resultData map[string]interface{}) string {
+	if playCheck != nil {
+		if detail, ok := playCheck["play_detail"].(string); ok && strings.TrimSpace(detail) != "" {
+			return detail
+		}
+	}
+	value, _ := resultData["play_video_type"].(string)
+	return value
+}
+
+// throwIfPlayLimited 对应上游 Parser.ThrowIfPlayLimited：result.play_check / result.play_video_type
+// 里给了播放范围且不是「整片可播」时，按原因或三态给出可读文案（只说「播放受限」会让用户
+// 无法判断是区域、付费、大会员、未到时间、仅试看还是完全不可播）。
+//
+// 优先级（上游 1f44f4e）：明确非空的 limit_play_reason 高于播放范围，即使范围是 PLAY_WHOLE
+// 也按原因拒绝；原因为空时才允许 PLAY_WHOLE 放行，并对 PREVIEW/NONE 分档提示。
 func throwIfPlayLimited(root map[string]interface{}) error {
 	resultData, ok := root["result"].(map[string]interface{})
 	if !ok {
 		return nil
 	}
-	playCheck, ok := resultData["play_check"].(map[string]interface{})
-	if !ok {
-		return nil
-	}
+	// 部分响应省略 play_check，只在 result 里给 play_video_type；null/字符串等非对象形态
+	// 按缺失处理，不能因为形态异常把可播响应判成限制。
+	playCheck, _ := resultData["play_check"].(map[string]interface{})
 	reason, _ := playCheck["limit_play_reason"].(string)
-	detail, _ := playCheck["play_detail"].(string)
-	if strings.TrimSpace(reason) == "" && strings.TrimSpace(detail) == "" {
+	hasReason := strings.TrimSpace(reason) != ""
+	detail := resolvePlayScopeValue(playCheck, resultData)
+	scope := classifyPlayScope(detail)
+
+	// 整片可播是正常响应：不打用户可见日志（每条可播番剧打一行会淹没有用输出），
+	// 只走 Debug 便于排障（上游 2b8d94d 的放行规则）。
+	if !hasReason && scope == playScopeWhole {
+		util.LogDebug("play_check: 整片可播（play_detail=%s）", detail)
 		return nil
 	}
+	if !hasReason && strings.TrimSpace(detail) == "" {
+		return nil
+	}
+
 	var message string
 	switch reason {
 	case "AREA_LIMIT":
@@ -76,7 +127,14 @@ func throwIfPlayLimited(root map[string]interface{}) error {
 	case "TIME_LOCK":
 		message = "当前番剧/视频尚未到可播放时间，接口返回不可播放"
 	default:
-		message = "当前番剧/视频存在播放限制，接口返回不可播放"
+		switch {
+		case !hasReason && scope == playScopePreview:
+			message = "当前番剧/视频仅能试看：当前凭据只拿到试看片段，请登录（Cookie / --access-token）并在需要时开通大会员"
+		case !hasReason && scope == playScopeNone:
+			message = "当前番剧/视频对当前账号完全不可播放：可能未登录、非大会员，或内容已下架/受地区限制"
+		default:
+			message = "当前番剧/视频存在播放限制，接口返回不可播放"
+		}
 	}
 	return fmt.Errorf("%s (limit_play_reason=%s, play_detail=%s)", message, reason, detail)
 }

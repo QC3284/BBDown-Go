@@ -14,8 +14,10 @@ import (
 	"github.com/QC3284/BBDown-Go/internal/util"
 )
 
-// Fixture replay harness, ported from upstream ParserFixtureTests: the fixtures
-// in testdata/ are the real API responses upstream recorded, and config.Host
+// Fixture replay harness, ported from upstream ParserFixtureTests: most fixtures
+// in testdata/ are real API responses upstream recorded; the two bangumi-play-*
+// fixtures are synthetic (hand-built API shape for play-limit edge cases upstream
+// never recorded). config.Host
 // points the parser at a local TLS server that replays them. This locks the
 // parse trunk (data root, track mapping, DRM extraction, error propagation)
 // without touching the network, so a future API shape change turns a test red
