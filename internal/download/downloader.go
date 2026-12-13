@@ -840,7 +840,14 @@ func singleDownload(ctx context.Context, url, destPath string, pr probeResult, c
 	chain := cfg.candidateChain(url)
 	attempts := candidateAttempts(chain, cfg.retryCount())
 	cur := 0
-	for attempt := 0; attempt < attempts; attempt++ {
+	// 闭区间首请求（上游 v1.7.12 Q2）：总长已知时发 bytes=N-(total-1)——海外源
+	// akamaized.net 拒绝开放区间 bytes=N-（403）。206 未声明总长时降级为开放区间重来一次；
+	// 206 的权威总长与探测不符时按权威总长修正一次。这两种重来都**不消耗 --retry-count**
+	// （上游 MissingRangeTotalException / RemoteSizeMismatchException 的 catch 不递增 retry），
+	// 否则 --retry-count 1 时修正后没有剩余下载机会。循环改成手动递增 attempt 以表达这一点。
+	useClosedRange := true
+	sizeRepaired := false
+	for attempt := 0; attempt < attempts; {
 		activeURL := chain[cur]
 
 		var offset int64
@@ -900,13 +907,18 @@ func singleDownload(ctx context.Context, url, destPath string, pr probeResult, c
 			if cfg.Cookie != "" {
 				req.Header.Set("Cookie", cfg.Cookie)
 			}
-			if offset > 0 {
+			if pr.size > 0 && useClosedRange {
+				// 闭区间：bytes=N-(total-1)。续传时 N 是本地已就位的前缀长度；总长未知
+				// （pr.size<=0）不发 Range，保持整文件 GET 的既有语义。
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, pr.size-1))
+			} else if offset > 0 || !useClosedRange {
+				// 续传偏移，或闭区间 206 未声明总长后的降级：发开放区间 bytes=N-。
 				req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-				if ifRange != "" {
-					// Let the server confirm the local prefix still belongs to this
-					// resource; a 200/412 response makes us restart/rewrite below.
-					req.Header.Set("If-Range", ifRange)
-				}
+			}
+			if offset > 0 && ifRange != "" {
+				// Let the server confirm the local prefix still belongs to this
+				// resource; a 200/412 response makes us restart/rewrite below.
+				req.Header.Set("If-Range", ifRange)
 			}
 
 			resp, err := client.Do(req)
@@ -917,19 +929,30 @@ func singleDownload(ctx context.Context, url, destPath string, pr probeResult, c
 
 			switch {
 			case resp.StatusCode == http.StatusPartialContent:
-				// 产物校验：HEAD 探测与 Range 响应是两个独立声明，互相矛盾时产物不可信——
-				// 旧行为会先把这份长度不对的内容落盘，再靠末尾那条长度检查报错。
-				if total := rangeTotal(resp.Header.Get("Content-Range")); pr.size > 0 && total > 0 && total != pr.size {
-					return fmt.Errorf("服务器两次声明的长度不一致：HEAD 探测 %d 字节，Range 响应 %d 字节", pr.size, total)
-				}
-				if offset > 0 {
-					if got := rangeStart(resp.Header.Get("Content-Range")); got >= 0 && got != offset {
-						// Server ignored our offset: restart from scratch.
-						offset = 0
-						if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
-							return err
-						}
+				contentRange := resp.Header.Get("Content-Range")
+				// 有界 Range 信任（上游 v1.7.12 Q3）：Content-Range 的起始必须等于我们请求的偏移。
+				// 旧行为在偏移不符时静默把 offset 归零继续写——服务器若把偏移 400 起的字节当成
+				// 从 0 开始的响应体返回，本地长度恰好匹配，就会把错位内容当成功交付。这里丢弃
+				// 本地内容并按可重试错处理（retryClassOther，沿用退避重试）。
+				if got := rangeStart(contentRange); got != offset {
+					if err := discardLocalPrefix(tmp); err != nil {
+						return err
 					}
+					return &rangeOffsetMismatchError{requested: offset, actual: got}
+				}
+				total := rangeTotal(contentRange)
+				// 闭区间由探测总长划定；206 没声明尾段（bytes N-M/*）时无法确认总长，改用
+				// 开放区间重来一次（不读响应体，直接由调用方重试；上游 MissingRangeTotalException）。
+				if pr.size > 0 && useClosedRange && total <= 0 {
+					return errMissingClosedRangeTotal
+				}
+				// 206 尾段是权威总长：与探测值不符说明 HEAD 拿到的是缓存/占位长度。丢弃本地内容、
+				// 按权威总长重来一次（上游 RemoteSizeMismatchException，不消耗 --retry-count）。
+				if pr.size > 0 && total > 0 && total != pr.size {
+					if err := discardLocalPrefix(tmp); err != nil {
+						return err
+					}
+					return &remoteSizeMismatchError{expected: pr.size, actual: total}
 				}
 			case resp.StatusCode >= 200 && resp.StatusCode < 300:
 				// Full body (no range support or If-Range mismatch): restart.
@@ -1005,6 +1028,23 @@ func singleDownload(ctx context.Context, url, destPath string, pr probeResult, c
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		// 闭区间降级 / 权威总长修正都不消耗 --retry-count：同一次尝试内重来，attempt 不递增。
+		if errors.Is(err, errMissingClosedRangeTotal) {
+			useClosedRange = false
+			util.LogDebug("闭区间响应未声明资源总长，改用开放区间下载")
+			continue
+		}
+		var sizeMismatch *remoteSizeMismatchError
+		if errors.As(err, &sizeMismatch) {
+			if sizeRepaired {
+				// 同一下载只按权威总长修正一次：再次不符说明远端声明本身不稳定，按失败返回。
+				return err
+			}
+			sizeRepaired = true
+			pr.size = sizeMismatch.actual
+			util.LogDebug("Content-Range 总长与探测大小不符，已按权威总长(%d)继续下载", pr.size)
+			continue
+		}
 		// 分类重试策略（见 retry_policy.go）：确定性失败立刻放弃；412 只在成功轮换自动 UA
 		// 之后才重试；网络/404 有候选就立刻换地址，没有候选时才退避（网络短退避、404 沿用阶梯）。
 		plan := planTrackRetry(err, attempt, len(chain)-cur, cfg.retryDelay())
@@ -1023,13 +1063,16 @@ func singleDownload(ctx context.Context, url, destPath string, pr probeResult, c
 			cur++
 			util.LogWarn("%s，改用候选地址重试: %s", candidateSwitchReason(err), util.MaskUrl(chain[cur]))
 		}
+		retryNumber := attempt + 1
+		// 手动递增：上面的降级/修正 continue 路径不经过这里，因此不消耗 --retry-count。
+		attempt++
 		if plan.Backoff <= 0 {
 			continue
 		}
 		// 轨道级重试（上游 BBDownDownloadUtil.DownloadFileCoreAsync）记 Debug：
 		// 终端默认只该看到页面级那条 Warn。两级此前用同一句话，日志读起来像
 		// 「3×3=9 次连续重试」——用户实测就是这么被绕进去的。
-		util.LogDebug("下载失败(%s，第%d次重试, %dms后): %v", plan.Class, attempt+1, plan.Backoff.Milliseconds(), lastErr)
+		util.LogDebug("下载失败(%s，第%d次重试, %dms后): %v", plan.Class, retryNumber, plan.Backoff.Milliseconds(), lastErr)
 		if !sleepCtx(ctx, plan.Backoff) {
 			return ctx.Err()
 		}
@@ -1077,6 +1120,41 @@ func rangeStart(contentRange string) int64 {
 		}
 	}
 	return -1
+}
+
+// errMissingClosedRangeTotal：闭区间响应没有 Content-Range 尾段（bytes N-M/*），无法确认资源
+// 总长。调用方据此降级为开放区间重来一次，且不消耗 --retry-count（上游 MissingRangeTotalException）。
+var errMissingClosedRangeTotal = errors.New("闭区间响应未声明资源总长")
+
+// remoteSizeMismatchError：206 的权威总长（Content-Range 尾段）与探测总长不符。调用方据此
+// 按权威总长修正一次并丢弃本地内容（上游 RemoteSizeMismatchException）。
+type remoteSizeMismatchError struct {
+	expected int64
+	actual   int64
+}
+
+func (e *remoteSizeMismatchError) Error() string {
+	return fmt.Sprintf("服务器两次声明的长度不一致：HEAD 探测 %d 字节，Range 响应 %d 字节", e.expected, e.actual)
+}
+
+// rangeOffsetMismatchError：206 的 Content-Range 起始≠请求偏移，响应体对应的区间不可信。
+// 按可重试错处理（retryClassOther），本地内容已丢弃（上游 DownloadTransportException 语义）。
+type rangeOffsetMismatchError struct {
+	requested int64
+	actual    int64
+}
+
+func (e *rangeOffsetMismatchError) Error() string {
+	return fmt.Sprintf("Content-Range 起始偏移(%d)与请求偏移(%d)不符，远端内容已变化或服务器行为异常，已丢弃本地内容并重新下载", e.actual, e.requested)
+}
+
+// discardLocalPrefix 清空 .tmp 的本地前缀（上游 SetLength(0)）：偏移错位或权威总长修正时，
+// 本地已就位的内容一律不可信；文件不存在视为已丢弃。
+func discardLocalPrefix(tmp string) error {
+	if err := os.Truncate(tmp, 0); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // selectIfRange picks the validator for an If-Range header (upstream

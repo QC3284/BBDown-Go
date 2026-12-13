@@ -122,10 +122,14 @@ func TestMultiThreadFailureKeepsOriginalError(t *testing.T) {
 }
 
 // TestMultiThreadRangeNotSupportedFallsBack 钉住 ErrRangeNotSupported 的既有语义：
-// 服务器忽略 Range 时整体回退到单线程（服务端收到一次**不带** Range 的 GET）。
+// 服务器忽略 Range 时整体回退到单线程。
+//
+// 3.2.0 起单线程首请求改成闭区间 bytes=0-(size-1)（upstream v1.7.12 Q2），因此回退后的
+// 请求**带 Range**——旧断言「回退请求不带 Range」随契约变更改为「回退请求是完整闭区间」。
+// 多线程分片用的是开放/分片区间，不会撞上这个完整的闭区间请求。
 func TestMultiThreadRangeNotSupportedFallsBack(t *testing.T) {
 	const size = 4 << 20
-	var plainGets atomic.Int32
+	var closedGets atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
 			w.Header().Set("Content-Length", strconv.Itoa(size))
@@ -133,12 +137,13 @@ func TestMultiThreadRangeNotSupportedFallsBack(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		if r.Header.Get("Range") == "" {
-			plainGets.Add(1) // 单线程回退
+		rng := r.Header.Get("Range")
+		if rng == "bytes=0-"+strconv.Itoa(size-1) {
+			closedGets.Add(1) // 单线程回退：完整闭区间
 			_, _ = w.Write([]byte("short"))
 			return
 		}
-		if rangeStart(r.Header.Get("Range")) == 0 {
+		if rangeStart(rng) == 0 {
 			w.WriteHeader(http.StatusOK) // 忽略 Range → ErrRangeNotSupported
 			_, _ = w.Write([]byte("full-ish"))
 			return
@@ -154,8 +159,8 @@ func TestMultiThreadRangeNotSupportedFallsBack(t *testing.T) {
 	cfg := DownloadConfig{Client: newTestClient(), MultiThread: true, SegmentSizeMB: 1, RetryCount: 0, RetryDelayMs: 1}
 	// 回退后单线程拿到的长度与声明不符 → 整体报错是预期的；本用例只关心「回退发生过」。
 	_ = DownloadFile(context.Background(), srv.URL+"/a.m4s", dest, cfg)
-	if plainGets.Load() == 0 {
-		t.Error("ErrRangeNotSupported 之后应当回退到单线程（服务端会收到一次不带 Range 的 GET）")
+	if closedGets.Load() == 0 {
+		t.Error("ErrRangeNotSupported 之后应当回退到单线程（服务端会收到一次完整闭区间的 GET）")
 	}
 }
 

@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -19,21 +21,35 @@ import (
 // Content-Range 的权威总长）与实际写入的字节数：playurl 的 dash 轨道在现行 web 响应里根本没有
 // size 字段（真实响应实测），bandwidth × 时长只是估算（实测偏差 0.03%~1.4%），不能拿来做判定。
 
-// TestDownloadDiscardsStaleTmpWhenDeclaredSizeUnknown：HEAD 不被支持时声明长度未知，磁盘上
-// 上一次中断留下的 .tmp 无从校验。旧代码只在 2xx 分支删 .tmp，206 分支（offset 为 0 时同样
-// 从 0 写入）不删也不截断：产物 = 本次内容 + 旧尾部，比本次实际写入的字节还长，末尾是上一份
-// 资源的残留（--skip-mux 保留原始轨道时它就是交付物）。声明长度未知时本地前缀一律不可信是
-// 无条件的，不该依赖"哪个状态码分支顺手删了它"。
+// TestDownloadDiscardsStaleTmpWhenDeclaredSizeUnknown：HEAD 与带 Range 的探测都被拒绝时声明
+// 长度未知，磁盘上上一次中断留下的 .tmp 无从校验。旧代码只在 2xx 分支删 .tmp，206 分支
+// （offset 为 0 时同样从 0 写入）不删也不截断：产物 = 本次内容 + 旧尾部，比本次实际写入的
+// 字节还长，末尾是上一份资源的残留（--skip-mux 保留原始轨道时它就是交付物）。声明长度未知时
+// 本地前缀一律不可信是无条件的，不该依赖"哪个状态码分支顺手删了它"。
+//
+// 3.2.0 适配：offset 为 0 的请求收到 206 却不带 Content-Range 现在是协议错误（upstream
+// v1.7.12 Q3），所以"服务器乱回 206"不再是合法的未知长度场景；改用「三形态全被拒 + 下载请
+// 求回 206 且起始偏移正确」构造，206 仍然不带可信总长，仍走原来那条会留旧尾部的分支。
 //
 // 变异验证：去掉 singleDownload 里 pr.size <= 0 的丢弃分支，本用例变红（产物 4096 字节）。
 func TestDownloadDiscardsStaleTmpWhenDeclaredSizeUnknown(t *testing.T) {
 	body := []byte("0123456789")
+	var plainGets atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
-			w.WriteHeader(http.StatusMethodNotAllowed) // 服务器不支持 HEAD：声明长度未知
+			w.WriteHeader(http.StatusMethodNotAllowed) // 服务器不支持 HEAD
 			return
 		}
-		// 不带 Range 的请求也可能被回 206（代码本来就单独处理了这个分支）：不截断就会留旧尾部。
+		if r.Header.Get("Range") != "" {
+			w.WriteHeader(http.StatusMethodNotAllowed) // 也不支持 Range：三形态全被拒
+			return
+		}
+		if plainGets.Add(1) == 1 {
+			w.WriteHeader(http.StatusMethodNotAllowed) // 探测的第三种形态同样被拒
+			return
+		}
+		// 下载请求：长度依旧未知（代码本来就单独处理 206 分支）；不截断就会留旧尾部。
+		w.Header().Set("Content-Range", "bytes 0-9/10")
 		w.WriteHeader(http.StatusPartialContent)
 		_, _ = w.Write(body)
 	}))
@@ -58,16 +74,19 @@ func TestDownloadDiscardsStaleTmpWhenDeclaredSizeUnknown(t *testing.T) {
 	}
 }
 
-// TestSingleThreadRejectsConflictingContentRangeTotal：HEAD 声明 1000 字节、Range 响应声明的
-// 权威总长却是 2000 字节——两次声明互相矛盾，产物不可信。旧行为会把这份长度不对的内容落盘，
-// 只是恰好被末尾的长度检查拦下（错误信息也说不清是哪一份声明不对）。
+// TestSingleThreadCorrectsConflictingContentRangeTotal：HEAD 声明 1000 字节，续传请求
+// bytes=400-999 的 206 却声明权威总长 2000 字节——HEAD 拿到的是缓存/占位长度。3.2.0 起按
+// 权威总长修正一次、丢弃本地前缀、从 0 重新闭区间下载，而不是拿错误的长度空转重试
+// （upstream v1.7.12 Q2/Q3）。RetryCount 只有 1：修正不消耗 --retry-count 才可能成功。
 //
-// 变异验证：去掉 206 分支里的 rangeTotal 校验，本用例变红（下载判成功）。
-func TestSingleThreadRejectsConflictingContentRangeTotal(t *testing.T) {
+// 变异验证：去掉 206 分支的 RemoteSizeMismatch 修正（退回直接报错），本用例变红。
+func TestSingleThreadCorrectsConflictingContentRangeTotal(t *testing.T) {
 	const probed = 1000
 	const served = 2000
 	const offset = 400
 
+	var mu sync.Mutex
+	var ranges []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
 			w.Header().Set("Accept-Ranges", "bytes")
@@ -75,10 +94,28 @@ func TestSingleThreadRejectsConflictingContentRangeTotal(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		// 服务器按 Range 给内容，但声明的总长与 HEAD 探测到的不是同一个对象。
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, probed-1, served))
+		rng := r.Header.Get("Range")
+		mu.Lock()
+		ranges = append(ranges, rng)
+		n := len(ranges)
+		mu.Unlock()
+		if n == 1 {
+			// 第一段：按请求的续传偏移给内容，但声明的权威总长与 HEAD 探测值不同。
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, probed-1, served))
+			w.Header().Set("Content-Length", strconv.Itoa(probed-offset))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(make([]byte, probed-offset))
+			return
+		}
+		// 修正后必须从 0 重新闭区间到权威总长-1。
+		if rng != fmt.Sprintf("bytes=0-%d", served-1) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", served-1, served))
+		w.Header().Set("Content-Length", strconv.Itoa(served))
 		w.WriteHeader(http.StatusPartialContent)
-		_, _ = w.Write(make([]byte, probed-offset))
+		_, _ = w.Write(make([]byte, served))
 	}))
 	defer srv.Close()
 
@@ -97,15 +134,78 @@ func TestSingleThreadRejectsConflictingContentRangeTotal(t *testing.T) {
 	}
 
 	cfg := DownloadConfig{Client: newTestClient(), RetryCount: 1, RetryDelayMs: 1}
-	dlErr := DownloadFile(context.Background(), url, dest, cfg)
+	if err := DownloadFile(context.Background(), url, dest, cfg); err != nil {
+		t.Fatalf("按权威总长修正一次后应当成功（修正不消耗 --retry-count）: %v", err)
+	}
+	if info, statErr := os.Stat(dest); statErr != nil || info.Size() != served {
+		t.Errorf("产物大小 = %v (err=%v)，期望按权威总长重下的 %d 字节", info, statErr, served)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), ranges...)
+	mu.Unlock()
+	want := []string{
+		fmt.Sprintf("bytes=%d-%d", offset, probed-1),
+		fmt.Sprintf("bytes=0-%d", served-1),
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("Range 序列 = %v，期望 %v（先续传，再按权威总长从 0 重下）", got, want)
+	}
+}
+
+// TestSingleThreadFailsWhenTotalKeepsChanging：修正一次之后权威总长又变——远端声明本身不稳定，
+// 必须直接报错，不能无限修正（整轨只修正一次）。
+func TestSingleThreadFailsWhenTotalKeepsChanging(t *testing.T) {
+	const probed = 1000
+	const first = 2000
+	const second = 3000
+
+	var mu sync.Mutex
+	var ranges []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Length", strconv.Itoa(probed))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		rng := r.Header.Get("Range")
+		mu.Lock()
+		ranges = append(ranges, rng)
+		n := len(ranges)
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", probed-1, first))
+			w.Header().Set("Content-Length", strconv.Itoa(probed))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(make([]byte, probed))
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", first-1, second))
+		w.Header().Set("Content-Length", strconv.Itoa(first))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(make([]byte, first))
+	}))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "out.bin")
+	// RetryCount 3：修正之后仍有重试机会，但权威总长继续变化时应当直接失败、不再空转。
+	cfg := DownloadConfig{Client: newTestClient(), RetryCount: 3, RetryDelayMs: 1}
+	dlErr := DownloadFile(context.Background(), srv.URL+"/v.m4s", dest, cfg)
 	if dlErr == nil {
-		t.Fatal("两次声明的总长互相矛盾时必须报错，不能把内容当成完整产物交付")
+		t.Fatal("权威总长反复变化时必须报错，不能继续修正或把内容当成完整产物交付")
 	}
 	if !strings.Contains(dlErr.Error(), "两次声明的长度不一致") {
 		t.Errorf("错误信息应指出两次声明不一致，实际 %q", dlErr.Error())
 	}
+	mu.Lock()
+	n := len(ranges)
+	mu.Unlock()
+	if n != 2 {
+		t.Errorf("修正只允许一次：期望 2 次请求（探测后的首次 + 修正后一次），实际 %d 次", n)
+	}
 	if _, statErr := os.Stat(dest); statErr == nil {
-		t.Error("长度矛盾的下载不得落成最终产物")
+		t.Error("总长反复变化的下载不得落成最终产物")
 	}
 }
 

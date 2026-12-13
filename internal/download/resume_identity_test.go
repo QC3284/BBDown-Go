@@ -258,8 +258,10 @@ func TestResumeRejectedWhenValidatorSetDiffers(t *testing.T) {
 	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, body) {
 		t.Fatalf("产物不完整或内容不符：err=%v 大小=%d", err, len(got))
 	}
-	if len(ranges) < 2 || ranges[1] != "" {
-		t.Errorf("校验器集合不一致时必须整份重下（第二段不应带 Range），实际 Range 序列 = %v", ranges)
+	// 3.2.0 起首请求是闭区间，所以「整份重下」不再表现为不带 Range，而是从偏移 0 重新闭合区间。
+	wantFullRange := fmt.Sprintf("bytes=0-%d", total-1)
+	if len(ranges) < 2 || ranges[1] != wantFullRange {
+		t.Errorf("校验器集合不一致时必须整份重下（第二段应为 %q），实际 Range 序列 = %v", wantFullRange, ranges)
 	}
 	if served != total {
 		t.Errorf("第二段实际下载 %d 字节，期望整份 %d（旧行为会只补缺口）", served, total)
