@@ -679,28 +679,50 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 		}
 
 		// Save path
-		savePath := download.FormatSavePath(savePathFormat, title, selectedVideo, selectedAudio, page, pagesCount, apiType, pubTime)
-		// Ensure mp4 extension for muxer output
-		if !strings.HasSuffix(strings.ToLower(savePath), ".mp4") && !w.Cfg.AudioOnly {
-			savePath += ".mp4"
-		}
+		//
+		// BBDownT 1f39177：先按「当前命名」算本页产物，再补算历史命名（旧版本按 1~3 位补零，
+		// 见 legacyPageWidths），存在性检查对两者一视同仁——否则升级后同一个 P 会被当成新产物
+		// 重下一次，旁边多出第二份文件。
+		//
+		// 当前名与历史名统一走 render：扩展名规则（.mp4 / 音频原生格式）与语言后缀注入必须
+		// 完全一致，否则历史名候选会漏掉 .audio-<code> 后缀，仍然认不出。
+		productExt := ".mp4"
+		audioHint := ""
 		if w.Cfg.AudioOnly {
 			ext, hint, err := audioOutputExt(selectedAudio, w.audioFormat)
 			if err != nil {
 				util.LogError("--audio-format 错误：%v", err)
 				return false
 			}
-			if !strings.HasSuffix(strings.ToLower(savePath), ext) {
-				savePath += ext
+			productExt, audioHint = ext, hint
+		}
+		render := func(format string) string {
+			p := download.FormatSavePath(format, title, selectedVideo, selectedAudio, page, pagesCount, apiType, pubTime)
+			if w.Cfg.AudioOnly {
+				if !strings.HasSuffix(strings.ToLower(p), productExt) {
+					p += productExt
+				}
+			} else if !strings.HasSuffix(strings.ToLower(p), ".mp4") {
+				p += ".mp4"
 			}
-			// 提示文案统一带一个 %s（产物文件名占位符）；默认 FLAC 那一行与 3.1.1 已发布输出逐字一致。
-			if hint != "" {
-				util.Log(hint, filepath.Base(savePath))
+			// t79：语言后缀的唯一注入点（页面产物）。配音轨/背景音轨不经过这里，见 pageArtifactPath。
+			return w.pageArtifactPath(p)
+		}
+		savePath := render(savePathFormat)
+		// 提示文案统一带一个 %s（产物文件名占位符）；默认 FLAC 那一行与 3.1.1 已发布输出逐字一致。
+		if audioHint != "" {
+			util.Log(audioHint, filepath.Base(savePath))
+		}
+		util.LogDebug("SavePath: %s", savePath)
+
+		// 历史命名候选：只有多 P 模板含 <pageNumberWithZero> 时才可能存在；
+		// 单 P 模板与 --no-padding-page-num 的 <pageNumber> 都没补零，历史名与当前名逐字相同。
+		candidates := []string{savePath}
+		for _, width := range legacyPageWidths(savePathFormat, pagesCount) {
+			if legacy := render(formatPageWidth(savePathFormat, width, page.Index)); legacy != savePath {
+				candidates = append(candidates, legacy)
 			}
 		}
-		// t79：语言后缀的唯一注入点（页面产物）。配音轨/背景音轨不经过这里，见 pageArtifactPath。
-		savePath = w.pageArtifactPath(savePath)
-		util.LogDebug("SavePath: %s", savePath)
 
 		// v3 的选中确认行（⑥）：预计总大小与输出路径。
 		//
@@ -717,10 +739,10 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 		// (acquired once for the page; see the declaration above).
 		productLock.acquire(savePath)
 
-		// Skip if exists（上游语义）。--overwrite 时跳过这一步：归档里想重下/重编码时需要它，
-		// 否则只能手动删文件（本仓新增开关，见 §4.44）。
-		if shouldSkipProduct(w.Cfg.Overwrite, savePath) {
-			return w.handleExistingProduct(savePath, title, page)
+		// Skip if exists（上游语义；含历史命名候选）。--overwrite 时跳过这一步：归档里想重下/重编码时
+		// 需要它，否则只能手动删文件（本仓新增开关，见 §4.44）。
+		if existingPath, ok := existingProductPath(w.Cfg.Overwrite, candidates); ok {
+			return w.handleExistingProduct(existingPath, title, page)
 		}
 		if w.Cfg.Overwrite {
 			if _, err := os.Stat(savePath); err == nil {
@@ -1801,10 +1823,56 @@ func clampRoleAudioIndex(aIndex, audioCount int) int {
 	return aIndex
 }
 
-// shouldSkipProduct 是「产物已存在 → 跳过下载」这条判定的**唯一真源**（默认 = 上游语义）；
-// `--overwrite` 在这里短路。抽成函数是为了让判定能被确定性单测，而不是在用例里复制一份逻辑。
-func shouldSkipProduct(overwrite bool, savePath string) bool {
-	return !overwrite && skipExistingProduct(savePath)
+// existingProductPath 是「产物已存在 → 跳过下载」这条判定的**唯一真源**（默认 = 上游语义）：
+// 依次检查当前命名与历史命名候选，返回命中的那一个；`--overwrite` 在这里短路（返回空串）。
+// 抽成函数是为了让判定能被确定性单测，而不是在用例里复制一份逻辑。
+func existingProductPath(overwrite bool, candidates []string) (string, bool) {
+	if overwrite {
+		return "", false
+	}
+	for _, path := range candidates {
+		if skipExistingProduct(path) {
+			return path, true
+		}
+	}
+	return "", false
+}
+
+// legacyPageWidths 给出「本页产物可能的历史补零宽度」（BBDownT 1f39177 的 FindLegacyOutput）。
+//
+// 我们自己的两种历史口径：
+//   - 最初的 Go 重写（commit 2e3742f）用固定 %02d → 任何分 P 数下都是两位；
+//   - 现行 FormatSavePath 用 digits(pagesCount)（向下取齐到分 P 总数的位数）。
+//
+// 上游 C# 的历史口径还包含一位与三位（旧版 BBDown 曾按 1~3 位补零）。取三者的并集
+// 1..max(3, digits(pagesCount))，再排除当前宽度——同宽度的候选与当前命名逐字相同。
+//
+// 只在模板含 <pageNumberWithZero> 时返回（--no-padding-page-num 用的是不补零的 <pageNumber>，
+// 不存在历史命名差异）。这里**不能**按 pagesCount > 1 短路（qa task-28 F2）：连载番剧未完结时
+// resolveSavePathFormat 的 useMultiWhenSingle 会让「多 P 模板 + 本次只选一集（pagesCount == 1）」
+// 也走多 P 模板，当前命名是 [P1]，而旧版可能留下 [P01]/[P001]——短路就会重复下载。
+func legacyPageWidths(format string, pagesCount int) []int {
+	if !strings.Contains(format, "<pageNumberWithZero>") {
+		return nil
+	}
+	maxWidth := 3
+	if current := len(strconv.Itoa(pagesCount)); current > maxWidth {
+		maxWidth = current
+	}
+	widths := make([]int, 0, maxWidth-1)
+	for width := 1; width <= maxWidth; width++ {
+		if width == len(strconv.Itoa(pagesCount)) {
+			continue
+		}
+		widths = append(widths, width)
+	}
+	return widths
+}
+
+// formatPageWidth 把模板里的 <pageNumberWithZero> 按指定补零宽度预先渲染成该历史命名，
+// 再交给 FormatSavePath（此时模板里已无该占位符，其余占位符照常展开）。
+func formatPageWidth(format string, width, index int) string {
+	return strings.ReplaceAll(format, "<pageNumberWithZero>", fmt.Sprintf("%0*d", width, index))
 }
 
 // skipExistingProduct 判断产物是否已存在且可用（非空）。
