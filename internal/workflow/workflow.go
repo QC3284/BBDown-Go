@@ -1416,26 +1416,12 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 			if _, err := os.Stat(coverPath); err != nil {
 				coverPath = ""
 			}
-			// Mux into a unique temporary file and move it into place only on
-			// success. Writing straight to savePath left a truncated file when the
-			// mux was interrupted or failed, and the "已存在, 跳过下载" check above
-			// then treated that half-file as a finished download forever (upstream
-			// muxes to savePath + ".muxing-{guid}.mp4" and renames).
-			// 混流临时文件与最终产物同扩展名：-f 由扩展名决定容器，.flac 产物若用 .mp4 临时名会带着 MP4 容器
-			//（2026-10-17 原生格式输出：FLAC → .flac 需要 muxPath 也以 .flac 结尾）。
-			muxExt := filepath.Ext(savePath)
-			muxPath := fmt.Sprintf("%s.muxing-%d%s", strings.TrimSuffix(savePath, muxExt), time.Now().UnixNano(), muxExt)
-			muxErr := muxer.MuxAV(ctx, w.Cfg.UseMP4box, page.Bvid(), videoPath, audioPath, muxPath,
-				desc, title, page.OwnerName, episodeTitle, coverPath, lang,
-				downloadedSubs, w.Cfg.AudioOnly, w.Cfg.VideoOnly, w.Cfg.SimplyMux,
-				page.Points, pubTime, isHevc, backgroundMaterial, w.Cfg.MuxerTimeout)
-			if muxErr != nil {
-				os.Remove(muxPath)
-				return w.failPage(pageStageMux, "合并失败: %v", muxErr)
-			}
-			if err := os.Rename(muxPath, savePath); err != nil {
-				os.Remove(muxPath)
-				return w.failPage(pageStageMux, "合并产物落盘失败: %v", err)
+			// 混流 + 原子提交 + 输入清理收进 muxPageProduct（C6，上游 DownloadFinalizer）：
+			// 混流前/提交前各查一次取消，失败或取消都清理已消费的轨道，避免重跑复用未验证轨道。
+			if !w.muxPageProduct(ctx, page, savePath, videoPath, audioPath,
+				desc, title, episodeTitle, coverPath, lang, downloadedSubs,
+				backgroundMaterial, pubTime, isHevc) {
+				return false
 			}
 		} else if w.Cfg.AudioOnly && audioPath != "" {
 			// AudioOnly + --skip-mux：音频轨直接落盘到目标路径。目标目录可能还不存在
@@ -1451,25 +1437,11 @@ func (w *Workflow) downloadOnePage(ctx context.Context, p *parser.Parser, page e
 			audioPath = savePath // 落盘后的真实路径：下方 --skip-mux 的 OnSaved 不能再用旧临时路径
 		}
 
-		// Cleanup temp files (skip-mux keeps the raw streams as products, upstream).
+		// Cleanup temp files. 混流输入已由 muxPageProduct 在提交后清理（失败/取消也清理，上游
+		// e21b406）；这里只剩 --skip-mux 的产物登记。b67c7e8 同时去掉了 200ms 的固定等待：
+		// 混流进程退出（exec 返回）即文件句柄已释放，清理按事件而非时间进行。
 		util.Log("清理临时文件...")
-		time.Sleep(200 * time.Millisecond)
-		if !w.Cfg.SkipMux {
-			if videoPath != "" {
-				os.Remove(videoPath)
-			}
-			if audioPath != "" {
-				os.Remove(audioPath)
-			}
-			// Only consumed material may be deleted: with --skip-mux nothing
-			// muxed these tracks, so deleting them would discard downloaded data
-			// the user asked to keep (the video/audio tracks are kept above too).
-			for _, m := range backgroundMaterial {
-				if m.Path != "" {
-					os.Remove(m.Path)
-				}
-			}
-		} else {
+		if w.Cfg.SkipMux {
 			// --skip-mux 的产物就是原始轨道本身，pageProduct 必须指向真实存在的文件，
 			// 否则聚合行 stat 失败、累计恒为 0（qa task-17 F2-1）。AudioOnly 已在上面落盘，
 			// audioPath 此时就是 savePath；视频+音频并存时以视频为主产物。
