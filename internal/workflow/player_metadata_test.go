@@ -66,8 +66,11 @@ func TestPlayerMetadataSharesOneRequestForChaptersAndSubtitles(t *testing.T) {
 	if n := hits.Load(); n != 1 {
 		t.Fatalf("章节+字幕应当只发一次播放器元数据请求，实际 %d 次", n)
 	}
-	if len(page.Points) != 1 || page.Points[0].Title != "开场" || page.Points[0].Start != 10 || page.Points[0].End != 20 {
-		t.Fatalf("章节没有从同一响应里解析出来：%+v", page.Points)
+	// 同时钉住 C13 尾部合成：view_points 只到 20 秒，page.Dur=100（秒）→ 补「正片」20-100。
+	if len(page.Points) != 2 ||
+		page.Points[0].Title != "开场" || page.Points[0].Start != 10 || page.Points[0].End != 20 ||
+		page.Points[1].Title != "正片" || page.Points[1].Start != 20 || page.Points[1].End != 100 {
+		t.Fatalf("章节没有从同一响应里解析并补齐片尾：%+v", page.Points)
 	}
 	subs := wf.subtitlesFor(context.Background(), page)
 	if len(subs) != 1 {

@@ -145,7 +145,10 @@ func (w *Workflow) fetchPagePlayerMetadata(ctx context.Context, page *entity.Pag
 	}
 	meta := playerMetadataFunc(ctx, w.HTTPClient, page.Cid, page.Aid, needChapters, needSubtitles)
 	if needChapters {
-		page.Points = meta.Points
+		// C13（BBDownT v2.2.1 5e8197d）：章节没覆盖到片尾时补一段「正片」。
+		// page.Dur 是秒（3.1.6 C2 起番剧 season duration 已从毫秒换算）；空章节列表不补
+		// （有意偏离，见 appendTailViewPoint 注释）。
+		page.Points = appendTailViewPoint(meta.Points, page.Dur)
 	}
 	if needSubtitles && meta.SubtitlesAnswered {
 		// 合并路径绕过了 util.GetSubtitles，t78 的语言/AI 策略筛选必须在这里补上
